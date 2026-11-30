@@ -1,0 +1,30 @@
+# PASE configuration — copy to ~/.config/pase/config.toml
+#
+# Every key below is optional. Environment variables win over this file.
+# Local Ollama defaults to a 2048-token context, so the digest is deliberately
+# small (6000 chars ≈ 1500 tokens). See pase/README.md to raise it.
+
+[llm]
+base_url = "http://127.0.0.1:11434/v1"
+model = "gemma3:1b"
+api_key = "ollama"          # optional for local Ollama
+timeout = 60
+max_digest_chars = 6000
+retry_seconds = 300         # backoff between failed analyses
+max_attempts = 5            # then the queue row is dead-lettered (status=failed)
+enabled = true
+
+[discovery]
+# sessions_ls = "/Users/you/bin/sessions-ls"
+# claude_dir = "~/.claude/projects"
+# opencode_db = "~/.local/share/opencode/opencode.db"
+
+[sync]
+watch_interval = 120
+# Run the model during the opportunistic sync that precedes every command.
+# Off by default so `pase` never blocks on a slow endpoint.
+analyze_on_invocation = false
+
+[inbox]
+# Hide items whose live sessions are all still working.
+hide_working = true
