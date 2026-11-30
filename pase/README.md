@@ -22,8 +22,8 @@ commits, or marks work done on its own.
 
 - Python 3.11+ (uses `tomllib`); standard library only, nothing to pip install.
 - `sessions-ls` (`PASE_SESSIONS_LS`, `PATH`, or `./sessions-ls` at the repo root).
-- Optional: `tmux` (for the jump command), `git` (ground truth), Ollama or any
-  OpenAI-compatible endpoint (for LLM snapshots).
+- Optional: a terminal for `pase tui`, `tmux` (for the jump command), `git`
+  (ground truth), Ollama or any OpenAI-compatible endpoint (for LLM snapshots).
 
 ## Install
 
@@ -59,6 +59,7 @@ pase unlink <session>
 pase merge <source> <target>
 pase split <id> <session>
 pase sync [--watch] [--interval N]
+pase tui                   # optional full-screen inbox (needs a TTY)
 ```
 
 Global `--no-sync` skips the opportunistic reconciliation that normally runs
@@ -83,6 +84,46 @@ Session references are `kind:session_id` (`claude:uuid`,
   the inbox. The model can suggest `likely_complete`; it can never mark done.
 - **One work item per new session** for the MVP. Use `link`, `merge` and `split`
   to correct grouping; automatic LLM grouping is deferred.
+
+## Interactive inbox (`pase tui`)
+
+`pase` without a command is, and remains, the scriptable plain-text inbox.
+`pase tui` is an optional full-screen browser for the same data. It requires a
+terminal on stdin and stdout; otherwise it prints a clear message and exits 2.
+Unlike the other commands it does **not** run the opportunistic sync on entry,
+so it opens instantly — press `S` when you want a fresh deterministic pass.
+
+The TUI is read-only with respect to work-item state: `done`, `dismiss` and
+`snooze` stay in the plain CLI. It can copy the continuation prompt and run a
+deterministic `sync` (never the LLM).
+
+| Key | Action |
+| --- | --- |
+| `↑`/`↓`, `j`/`k` | move the cursor |
+| `g` / `G` | first / last item |
+| `1`-`9`, `0` | jump to the first ten visible rows |
+| `/` | filter: terms are ANDed and matched against id, project, Why & Goal, next action, classification and status; accents and case are ignored (`Enter` applies, `Esc` cancels, `⌫` erases, `Ctrl-U` clears) |
+| `Enter` | open the full `show` view (snapshot, sessions, live git) |
+| `r` | open the resume briefing |
+| `c` | copy the continuation prompt (`pbcopy`/`wl-copy`/`xclip`/`xsel`) |
+| `R` | re-read the database (and live git in detail/resume) |
+| `S` | run `sync` with `analyze=False`, then refresh, showing a status line |
+| `?` | help overlay (`Esc`/`Enter` closes) |
+| `q` / `Esc` | quit (from the list) |
+
+In detail and resume views, `↑`/`↓` scroll one line, `PgUp`/`PgDn` scroll a
+page, `g`/`G` jump to the top/bottom, `c` copies, `r` switches detail → resume,
+and `Esc`/`Backspace` returns to the list; `q` still quits. Long document lines
+wrap at the terminal width. `render_show` runs live git once when the view opens
+and is cached until `R`, so moving around never shells out to git.
+
+The screen enters the alternate buffer, hides the cursor and restores both on
+every exit path (normal quit, `Ctrl-C`, exception, `SIGINT`/`SIGTERM`). Rows
+never wrap or write the last terminal column, wide CJK glyphs count as two
+cells, and narrow terminals drop the age/classification columns before
+truncating the goal. With `NO_COLOR` (or a non-color stdout) there is no ANSI
+color and `>` marks the selection. A broken item or render is reported in the
+status line; it never takes the TUI down.
 
 ## How sync works
 

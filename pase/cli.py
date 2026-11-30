@@ -87,6 +87,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--watch", action="store_true", help="foreground poller")
     p.add_argument("--interval", type=float, default=None,
                    help="seconds between passes (default 120, minimum 0.5)")
+
+    sub.add_parser(
+        "tui", parents=[common],
+        help="interactive full-screen inbox (requires a TTY)",
+        description="Interactive full-screen inbox. Requires a terminal on "
+                    "stdin and stdout; the plain `pase` inbox stays scriptable.",
+    )
     return parser
 
 
@@ -138,14 +145,22 @@ def main(argv: list[str] | None = None) -> int:
     raw, no_sync = _strip_global(raw)
     parser = build_parser()
     args = parser.parse_args(raw)
+    command = args.command or "inbox"
+
+    if command == "tui":
+        from . import tui
+
+        if not tui.is_interactive():
+            print(f"pase: {tui.TTY_MESSAGE}", file=sys.stderr)
+            return 2
+
     try:
         cfg = load_config()
     except ConfigError as exc:
         print(f"pase: error: {exc}", file=sys.stderr)
         return 2
-    command = args.command or "inbox"
 
-    if command != "sync" and not no_sync:
+    if command not in ("sync", "tui") and not no_sync:
         _auto_sync(cfg)
 
     try:
@@ -199,6 +214,10 @@ def main(argv: list[str] | None = None) -> int:
             return _split(conn, cfg, args.id, args.session)
         if command == "sync":
             return _sync(cfg, args.watch, args.interval)
+        if command == "tui":
+            from . import tui
+
+            return tui.run(cfg, conn)
         parser.error(f"unknown command: {command}")
         return 2
     finally:
