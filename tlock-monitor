@@ -1,0 +1,411 @@
+#!/usr/bin/env python3
+"""tlock-monitor — watch that test suites run one at a time under tlock.
+
+Samples the process table and reports:
+  - a test runner running without a tlock ancestor
+  - more than one test suite running at the same time
+  - a lock held by a pid that is no longer a live tlock process
+
+Usage:
+  tlock-monitor                    # follow, log to ~/.cache/tlock-monitor.log
+  tlock-monitor --once             # one sample, exit 1 if there is a violation
+  tlock-monitor --once --json      # machine-readable sample
+  tlock-monitor --interval 0.5 --status-every 5
+  tlock-monitor --log /tmp/mon.log --no-log
+  tlock-monitor --once --quiet
+
+It is read-only: it never takes the lock, never starts or stops suites. The
+one exception is a non-blocking flock probe used to read the current lock
+state; it releases immediately.
+
+Exit codes: 0 clean, 1 violation (--once), 2 monitor error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import shlex
+import signal
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+CACHE = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+DEFAULT_LOG = CACHE / "tlock-monitor.log"
+DEFAULT_STATUS = CACHE / "tlock-monitor.status"
+LOCK_FILE = Path(
+    os.environ.get("TLOCK_FILE") or (Path.home() / ".cache" / "tlock.lock")
+)
+
+# Direct executables that mean "a test suite is running".
+RUNNER_BINARIES = {
+    "pytest", "py.test", "jest", "vitest", "playwright", "phpunit", "rspec",
+    "ctest", "mocha", "ava", "tap", "karma", "tox", "nox", "nose2",
+}
+
+# Commands whose first meaningful subcommand is the test verb.
+TEST_SUBCOMMAND = {
+    "go", "cargo", "dotnet", "mvn", "mvnw", "gradle", "gradlew", "mix",
+    "make", "just", "task", "turbo", "nx", "deno",
+}
+
+TEST_VERBS = {"test", "tests", "check", "e2e", "ci", "verify"}
+
+
+@dataclass
+class Proc:
+    pid: int
+    ppid: int
+    command: str
+    argv: list[str] = field(default_factory=list)
+
+    @classmethod
+    def parse_line(cls, line: str) -> "Proc | None":
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3:
+            return None
+        try:
+            pid, ppid = int(parts[0]), int(parts[1])
+        except ValueError:
+            return None
+        return cls(pid, ppid, parts[2], _split(parts[2]))
+
+
+def _split(command: str) -> list[str]:
+    try:
+        return shlex.split(command)
+    except ValueError:
+        return command.split()
+
+
+def snapshot() -> dict[int, Proc]:
+    try:
+        out = subprocess.run(
+            ["ps", "-axo", "pid=,ppid=,command="],
+            capture_output=True, text=True, timeout=10,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    procs: dict[int, Proc] = {}
+    for line in out.splitlines():
+        proc = Proc.parse_line(line)
+        if proc is not None:
+            procs[proc.pid] = proc
+    return procs
+
+
+def _is_tlock(proc: Proc) -> bool:
+    for tok in proc.argv[:3]:
+        if os.path.basename(tok) == "tlock":
+            return True
+    return False
+
+
+def _is_runner(proc: Proc) -> bool:
+    # A tlock wrapper carries the test command in its own argv; it is not a
+    # second suite.
+    if _is_tlock(proc):
+        return False
+    argv = proc.argv
+    if not argv:
+        return False
+    base = os.path.basename(argv[0])
+    if base in RUNNER_BINARIES:
+        return True
+
+    if base.lower().startswith("python"):
+        for i, tok in enumerate(argv):
+            if tok == "-m" and i + 1 < len(argv) and argv[i + 1] in {
+                "pytest", "unittest", "tox", "nox", "nose2",
+            }:
+                return True
+        for tok in argv[1:]:
+            name = os.path.basename(tok)
+            if name in RUNNER_BINARIES:
+                return True
+            if name.startswith("test") and name.endswith(".py"):
+                return True
+        return False
+
+    if base in {"npm", "pnpm", "yarn", "bun"}:
+        for i, tok in enumerate(argv[1:], 1):
+            if tok in ("test", "t"):
+                return True
+            if tok == "run" and i + 1 < len(argv) and \
+                    argv[i + 1].split(":")[0].startswith("test"):
+                return True
+        return False
+
+    if base == "node":
+        return any(
+            a == "--test" or os.path.basename(a) in RUNNER_BINARIES
+            for a in argv[1:]
+        )
+
+    if base in TEST_SUBCOMMAND:
+        return any(tok in TEST_VERBS for tok in argv[1:])
+    return False
+
+
+def _ancestors(proc: Proc, procs: dict[int, Proc]):
+    seen: set[int] = set()
+    cur = proc
+    while cur is not None and cur.pid not in seen:
+        seen.add(cur.pid)
+        yield cur
+        cur = procs.get(cur.ppid)
+
+
+def _lock_state() -> dict:
+    try:
+        fd = os.open(LOCK_FILE, os.O_RDWR)
+    except FileNotFoundError:
+        return {"locked": False}
+    except OSError as exc:
+        return {"locked": None, "error": str(exc)}
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                raw = os.read(fd, 65536).decode("utf-8", "replace")
+                holder = json.loads(raw or "{}")
+            except (OSError, ValueError):
+                holder = {}
+            return {"locked": True, "holder": holder}
+        else:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return {"locked": False}
+    finally:
+        os.close(fd)
+
+
+def sample(procs: dict[int, Proc]) -> dict:
+    lock = _lock_state()
+    runners = [p for p in procs.values() if _is_runner(p)]
+
+    roots: list[dict] = []
+    for runner in runners:
+        chain = list(_ancestors(runner, procs))
+        if any(_is_runner(p) for p in chain[1:]):
+            continue  # a worker of another runner, not a new suite
+        tlock = next((p for p in chain if _is_tlock(p)), None)
+        roots.append({
+            "pid": runner.pid,
+            "cmd": runner.command,
+            "tlock_pid": tlock.pid if tlock else None,
+            "tlock_cmd": tlock.command if tlock else None,
+        })
+
+    unwrapped = [r for r in roots if r["tlock_pid"] is None]
+    by_lock: dict[int, list[dict]] = {}
+    for root in roots:
+        if root["tlock_pid"] is not None:
+            by_lock.setdefault(root["tlock_pid"], []).append(root)
+
+    tlock_procs = [p for p in procs.values() if _is_tlock(p)]
+    holder = (lock.get("holder") or {}) if lock.get("locked") else {}
+    holder_pid = holder.get("pid")
+    holder_proc = procs.get(holder_pid) if holder_pid else None
+
+    alerts: list[dict] = []
+    for root in unwrapped:
+        alerts.append({
+            "key": "unwrapped:%d" % root["pid"],
+            "kind": "unwrapped",
+            "message": "test runner without tlock: pid %d  %s" % (
+                root["pid"], root["cmd"]),
+        })
+
+    if len(roots) > 1:
+        alerts.append({
+            "key": "concurrent:" + ",".join(str(r["pid"]) for r in roots),
+            "kind": "concurrent",
+            "message": "%d test suites at once: %s" % (
+                len(roots), " | ".join(
+                    "pid %d %s" % (r["pid"], r["cmd"]) for r in roots)),
+        })
+
+    for tlock_pid, group in by_lock.items():
+        if len(group) > 1:
+            alerts.append({
+                "key": "multi-under-lock:%d" % tlock_pid,
+                "kind": "multi_under_lock",
+                "message": "%d suites under one tlock (pid %d): %s" % (
+                    len(group), tlock_pid,
+                    " | ".join(r["cmd"] for r in group)),
+            })
+
+    if lock.get("locked") and holder_pid:
+        if holder_proc is None or not _is_tlock(holder_proc):
+            alerts.append({
+                "key": "stale-holder:%s" % holder_pid,
+                "kind": "stale_holder",
+                "message": "lock says pid %s holds it, but that is not a "
+                           "live tlock process: %s" % (
+                               holder_pid, holder.get("cmd", "?")),
+            })
+
+    return {
+        "ts": datetime.now().isoformat(timespec="seconds"),
+        "lock": ("held" if lock.get("locked")
+                 else "free" if lock.get("locked") is False
+                 else "error"),
+        "holder_pid": holder_pid,
+        "holder_cmd": holder.get("cmd"),
+        "suites": len(roots),
+        "wrapped": len(roots) - len(unwrapped),
+        "unwrapped": len(unwrapped),
+        "waiting_tlock": len(tlock_procs) - len(by_lock),
+        "roots": roots,
+        "alerts": alerts,
+        "lock_error": lock.get("error"),
+    }
+
+
+class Monitor:
+    def __init__(self, args: argparse.Namespace):
+        self.args = args
+        self.log_path = None if args.no_log else Path(args.log).expanduser()
+        self.status_path = None if args.no_status else Path(
+            args.status).expanduser()
+        self.active: dict[str, dict] = {}
+        self.seen: set[str] = set()
+        self.samples = 0
+        self.max_suites = 0
+        self.alerts_total = 0
+        self.last_status = 0.0
+        self.log_fh = None
+
+        if self.log_path:
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            self.log_fh = open(self.log_path, "a", buffering=1)
+
+    def emit(self, line: str) -> None:
+        print(line, flush=True)
+        if self.log_fh:
+            self.log_fh.write(line + "\n")
+
+    def write_status(self, data: dict) -> None:
+        if not self.status_path:
+            return
+        try:
+            self.status_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.status_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False) + "\n")
+            os.replace(tmp, self.status_path)
+        except OSError:
+            pass
+
+    def handle(self, data: dict) -> None:
+        self.samples += 1
+        self.max_suites = max(self.max_suites, data["suites"])
+        current = {a["key"]: a for a in data["alerts"]}
+
+        for key in list(self.active):
+            if key not in current:
+                self.emit("[%s] CLEAR  %s" % (
+                    data["ts"], self.active[key]["kind"]))
+                del self.active[key]
+
+        for key, alert in current.items():
+            if key not in self.active:
+                self.alerts_total += 1
+                self.seen.add(alert["kind"])
+                self.emit("[%s] ALERT  %s" % (data["ts"], alert["message"]))
+            self.active[key] = alert
+
+        self.write_status(data)
+
+        if self.args.quiet and not current:
+            return
+        now = time.monotonic()
+        if now - self.last_status < self.args.status_every:
+            return
+        self.last_status = now
+        holder = ""
+        if data["lock"] == "held":
+            holder = " holder=%s %r" % (
+                data["holder_pid"] or "?", data["holder_cmd"] or "?")
+        elif data["lock"] == "error":
+            holder = " lock_error=%r" % (data["lock_error"],)
+        self.emit(
+            "[%s] %-6s%s suites=%d wrapped=%d unwrapped=%d waiting=%d" % (
+                data["ts"], data["lock"], holder, data["suites"],
+                data["wrapped"], data["unwrapped"], data["waiting_tlock"],
+            )
+        )
+
+    def run_once(self) -> int:
+        data = sample(snapshot())
+        self.handle(data)
+        if self.args.json:
+            print(json.dumps(data, indent=2, ensure_ascii=False))
+        return 1 if data["alerts"] else 0
+
+    def follow(self) -> int:
+        stop = False
+
+        def on_signal(_signum, _frame):
+            nonlocal stop
+            stop = True
+
+        signal.signal(signal.SIGINT, on_signal)
+        signal.signal(signal.SIGTERM, on_signal)
+        while not stop:
+            self.handle(sample(snapshot()))
+            # Sleep in small slices so Ctrl-C is responsive.
+            deadline = time.monotonic() + self.args.interval
+            while not stop and time.monotonic() < deadline:
+                time.sleep(min(0.1, deadline - time.monotonic()))
+        self.emit(
+            "[%s] SUMMARY samples=%d max_suites=%d alerts=%d kinds=%s" % (
+                datetime.now().isoformat(timespec="seconds"), self.samples,
+                self.max_suites, self.alerts_total,
+                ",".join(sorted(self.seen)) or "none",
+            )
+        )
+        return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="tlock-monitor",
+        description="Check that test suites run one at a time under tlock.",
+    )
+    parser.add_argument("--once", action="store_true",
+                        help="take one sample and exit (1 on violation)")
+    parser.add_argument("--interval", type=float, default=1.0,
+                        help="seconds between samples (default: 1)")
+    parser.add_argument("--status-every", type=float, default=10.0,
+                        help="seconds between status lines (default: 10)")
+    parser.add_argument("--log", default=str(DEFAULT_LOG),
+                        help="append log path (default: ~/.cache/tlock-monitor.log)")
+    parser.add_argument("--no-log", action="store_true", help="do not write a log")
+    parser.add_argument("--status", default=str(DEFAULT_STATUS),
+                        help="JSON status file (default: ~/.cache/tlock-monitor.status)")
+    parser.add_argument("--no-status", action="store_true",
+                        help="do not write the status file")
+    parser.add_argument("--quiet", action="store_true",
+                        help="only print alerts, not periodic status")
+    parser.add_argument("--json", action="store_true",
+                        help="with --once, also print the raw sample as JSON")
+    args = parser.parse_args(argv)
+
+    monitor = Monitor(args)
+    try:
+        return monitor.run_once() if args.once else monitor.follow()
+    except OSError as exc:
+        print("tlock-monitor: %s" % exc, file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
