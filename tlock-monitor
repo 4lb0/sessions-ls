@@ -84,6 +84,12 @@ def _split(command: str) -> list[str]:
         return command.split()
 
 
+def _base_name(path: str) -> str:
+    """vitest.mjs -> vitest, npm-cli.js -> npm, jest -> jest."""
+    name = os.path.basename(path).split(".")[0]
+    return name.replace("-cli", "")
+
+
 def snapshot() -> dict[int, Proc]:
     try:
         out = subprocess.run(
@@ -143,10 +149,24 @@ def _is_runner(proc: Proc) -> bool:
         return False
 
     if base == "node":
-        return any(
-            a == "--test" or os.path.basename(a) in RUNNER_BINARIES
-            for a in argv[1:]
-        )
+        names = [_base_name(a) for a in argv[1:]]
+        if "--test" in argv[1:] or any(n in RUNNER_BINARIES for n in names):
+            return True
+        # Node-based package managers: node .../pnpm.cjs test,
+        # node .../npm-cli.js run test, node .../corepack.cjs pnpm test.
+        for i, tok in enumerate(argv):
+            if _base_name(tok) not in {
+                "npm", "pnpm", "yarn", "bun", "npx", "corepack",
+            }:
+                continue
+            rest = argv[i + 1:]
+            for j, arg in enumerate(rest):
+                if arg in ("test", "t"):
+                    return True
+                if arg == "run" and j + 1 < len(rest) and \
+                        rest[j + 1].split(":")[0].startswith("test"):
+                    return True
+        return False
 
     if base in TEST_SUBCOMMAND:
         return any(tok in TEST_VERBS for tok in argv[1:])
