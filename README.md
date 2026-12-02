@@ -39,8 +39,9 @@ Interactive keys:
 | `q` / `Esc`    | quit                            |
 
 The first ten rows carry a shortcut: `1` to `9`, and `0` for the tenth. The
-number is the position in what is on screen, so after filtering `2` is the
-second match. Rows below the tenth have no shortcut.
+number sits immediately to the left of the session name, so it lines up with
+the field the eye follows. It is the position in what is on screen, so after
+filtering `2` is the second match. Rows below the tenth have no shortcut.
 
 `/` filters as you type: case- and accent-insensitive, so `sincronizacion`
 matches `Sincronización`, and multiple words are ANDed. While filtering, a
