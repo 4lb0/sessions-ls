@@ -1233,6 +1233,35 @@ class ColourTest(unittest.TestCase):
         self.assertNotIn(tui.STATUS_COLORS["working"], normal[-1])
 
 
+class LiveTickTest(unittest.TestCase):
+    def app(self):
+        app = tui.PaseTui(None, mock.Mock(color=False), auto_analyze=False)
+        app.conn = mock.Mock()
+        return app
+
+    def test_ticks_at_the_interval(self):
+        app = self.app()
+        calls = []
+
+        def refresh(conn, cfg, now=None):
+            calls.append(now)
+            return True
+
+        app.live.refresh = refresh
+        with mock.patch.object(tui.time, "monotonic",
+                               side_effect=[100.0, 100.5, 101.2]):
+            self.assertTrue(app.tick_live())    # first read
+            self.assertFalse(app.tick_live())   # inside the one-second window
+            self.assertTrue(app.tick_live())    # next tick redraws
+        self.assertEqual(len(calls), 2)
+
+    def test_failed_refresh_redraws_the_error(self):
+        app = self.app()
+        app.live.refresh = mock.Mock(return_value=False)
+        with mock.patch.object(tui.time, "monotonic", return_value=1000.0):
+            self.assertTrue(app.tick_live())
+
+
 class JumpTest(unittest.TestCase):
     def view(self, pane="%3", target="dev:2.1"):
         return {

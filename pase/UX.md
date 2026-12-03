@@ -13,6 +13,10 @@
 
 ## Keys / navigation (live tab)
 
+- The live list re-reads `sessions-ls` once per second (like the `sl` picker):
+  status, name, age and order move on their own. This tick never regenerates a
+  summary; only the batch worker, `r` or a cached summary change context. Git
+  info is reused for ten seconds; `R` clears it.
 - `Enter`: jump to the selected session's tmux pane, with the same
   `switch-client`, `select-window`, `select-pane` sequence as `sessions-ls`
   (attach if outside tmux). Do not quit PASE: inside tmux it keeps running in

@@ -33,6 +33,7 @@ from . import analysis, db, inbox, live, summaries, sync
 MIN_WIDTH = 40
 MIN_HEIGHT = 10
 HOTKEYS = "1234567890"
+LIVE_REFRESH_SECONDS = 1.0
 
 TTY_MESSAGE = (
     "tui requires an interactive terminal (stdin and stdout must be a TTY); "
@@ -1022,11 +1023,21 @@ class LiveState(TuiState):
     def __init__(self) -> None:
         super().__init__()
         self.source = "sessions-ls"
+        # Git is the expensive part of a build. The TUI re-reads the live list
+        # every second, so reuse git info for a few seconds unless the user
+        # explicitly refreshes (R clears this).
+        self.git_cache: dict = {}
+        self.git_ttl = 10.0
 
     def refresh(self, conn, cfg, now: float | None = None) -> bool:
         keep = self.selected_id()
         try:
-            doc = live.build(conn, cfg, now=time.time() if now is None else now)
+            doc = live.build(
+                conn, cfg,
+                now=time.time() if now is None else now,
+                git_cache=self.git_cache,
+                git_ttl=self.git_ttl,
+            )
         except Exception as exc:  # a broken discovery must not kill the screen
             self.message = f"live refresh failed: {exc}"
             return False
@@ -1342,6 +1353,7 @@ class PaseTui:
         self.pending_close: tuple[str, float] | None = None
         self._worker_snapshot: dict | None = None
         self._worker_written = 0
+        self._last_live_refresh = 0.0
         self._handlers: dict[int, object] = {}
 
     def active_state(self) -> TuiState:
@@ -1438,6 +1450,26 @@ class PaseTui:
         if self.worker is None:
             return ""
         return self.worker.short_status()
+
+    def tick_live(self) -> bool:
+        """Refresh the live list on a timer, like the ``sessions-ls`` picker.
+
+        Summaries are never regenerated here: this only re-reads discovery so
+        status, name and age move while the list sits open. The one-second
+        redraw also keeps the header clock live, exactly like ``sl``. Git info
+        is reused for a few seconds (``LiveState.git_ttl``); ``R`` clears it.
+        """
+        if self.conn is None:
+            return False
+        now = time.monotonic()
+        if now - self._last_live_refresh < LIVE_REFRESH_SECONDS:
+            return False
+        self._last_live_refresh = now
+        if not self.live.refresh(self.conn, self.cfg):
+            return True
+        if self.live.message.startswith("live refresh failed"):
+            self._set_message("")
+        return True
 
     # -- tmux jump -----------------------------------------------------
     def _jump_view(self) -> dict | None:
@@ -1548,6 +1580,8 @@ class PaseTui:
                 keys = read_keys(self.terminal.infd, self.tick)
                 if not keys:
                     changed = self._poll_worker()
+                    if self.tick_live():
+                        changed = True
                     if self.resized:
                         self.resized = False
                         changed = True
@@ -1774,9 +1808,12 @@ class PaseTui:
         """Re-read the live list (fresh sessions-ls), briefs and returns."""
         if clear_cache:
             self.live.clear_cache()
+            self.live.git_cache.clear()
             self.state.clear_cache()
         ok_live = self._refresh_state(self.live)
         ok_returns = self._refresh_state(self.state)
+        if ok_live:
+            self._last_live_refresh = time.monotonic()
         if announce:
             self._set_message("refreshed" if ok_live and ok_returns
                               else "refresh failed")

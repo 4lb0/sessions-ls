@@ -288,6 +288,21 @@ def _checkpoint_snapshot(conn, work_item_id: str | None):
     return db.latest_user_snapshot(conn, item["id"])
 
 
+def _cached_git(git_cache: dict, cwd: str, now: float,
+                ttl: float = 0.0) -> dict:
+    """Git info for *cwd*, reusing an entry younger than *ttl* seconds.
+
+    ``ttl=0`` always recollects, which keeps CLI output fresh. The TUI passes a
+    TTL so its one-second list refresh does not shell out to git every tick.
+    """
+    key = cwd or ""
+    entry = git_cache.get(key)
+    if entry is None or ttl <= 0 or now - entry[0] >= ttl:
+        entry = (now, gitinfo.collect(cwd or None))
+        git_cache[key] = entry
+    return entry[1]
+
+
 def _session_view(
     conn,
     now: float,
@@ -306,6 +321,7 @@ def _session_view(
     transcript_path: str | None,
     work_item_id: str | None,
     git_cache: dict,
+    git_ttl: float = 0.0,
 ) -> dict:
     events = _events(conn, key)
     first_user = events["first_user"]
@@ -381,10 +397,7 @@ def _session_view(
         if stale:
             badges.append("[stale]")
 
-    cache_key = cwd or ""
-    if cache_key not in git_cache:
-        git_cache[cache_key] = gitinfo.collect(cwd or None)
-    git = git_cache[cache_key]
+    git = _cached_git(git_cache, cwd, now, git_ttl)
 
     recent = []
     for event in events["recent"]:
@@ -452,7 +465,8 @@ def _session_view(
     }
 
 
-def _view_from_discovered(conn, ds, row, now: float, git_cache: dict) -> dict:
+def _view_from_discovered(conn, ds, row, now: float, git_cache: dict,
+                          git_ttl: float = 0.0) -> dict:
     return _session_view(
         conn, now,
         key=ds.key,
@@ -481,10 +495,12 @@ def _view_from_discovered(conn, ds, row, now: float, git_cache: dict) -> dict:
         ),
         work_item_id=row["work_item_id"] if row is not None else None,
         git_cache=git_cache,
+        git_ttl=git_ttl,
     )
 
 
-def _view_from_row(conn, row, now: float, git_cache: dict) -> dict:
+def _view_from_row(conn, row, now: float, git_cache: dict,
+                   git_ttl: float = 0.0) -> dict:
     return _session_view(
         conn, now,
         key=row["key"],
@@ -504,17 +520,20 @@ def _view_from_row(conn, row, now: float, git_cache: dict) -> dict:
         transcript_path=row["transcript_path"],
         work_item_id=row["work_item_id"],
         git_cache=git_cache,
+        git_ttl=git_ttl,
     )
 
 
-def build(conn, cfg, now: float | None = None) -> dict:
+def build(conn, cfg, now: float | None = None, git_cache: dict | None = None,
+          git_ttl: float = 0.0) -> dict:
     """The live list exactly as ``sessions-ls`` reports it.
 
     Discovery is authoritative (order, status, name, age). On failure, the DB's
     non-detached sessions are used so the view degrades instead of disappearing.
     """
     now = time.time() if now is None else now
-    git_cache: dict = {}
+    if git_cache is None:
+        git_cache = {}
     source = "sessions-ls"
     try:
         discovered = sessions_ls.discover(cfg)
@@ -527,7 +546,9 @@ def build(conn, cfg, now: float | None = None) -> dict:
             row = conn.execute(
                 "SELECT * FROM sessions WHERE key=?", (ds.key,)
             ).fetchone()
-            views.append(_view_from_discovered(conn, ds, row, now, git_cache))
+            views.append(_view_from_discovered(
+                conn, ds, row, now, git_cache, git_ttl
+            ))
     else:
         source = "db"
         rows = conn.execute(
@@ -535,7 +556,7 @@ def build(conn, cfg, now: float | None = None) -> dict:
             "ORDER BY COALESCE(last_activity, last_seen, 0) DESC, key ASC"
         ).fetchall()
         for row in rows:
-            views.append(_view_from_row(conn, row, now, git_cache))
+            views.append(_view_from_row(conn, row, now, git_cache, git_ttl))
 
     # A question/approval must never be hidden or delayed by generated notes.
     # Stable partition: blocked rows move first, everything else keeps the

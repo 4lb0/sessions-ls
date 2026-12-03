@@ -793,3 +793,22 @@ class DetailColourTest(unittest.TestCase):
         for label in ("What", "Story", "Close", "Next"):
             self.assertIn(live.BOLD + live.TITLE_COLOR + label, coloured)
         self.assertEqual(live.colour_session_document(text, False), text)
+
+
+class GitCacheTest(unittest.TestCase):
+    def test_ttl_reuses_git_info_until_it_expires(self):
+        cache = {}
+        with mock.patch("pase.live.gitinfo.collect",
+                        return_value={"dirty": False}) as collect:
+            live._cached_git(cache, "/repo", now=100.0, ttl=10.0)
+            live._cached_git(cache, "/repo", now=105.0, ttl=10.0)
+            live._cached_git(cache, "/repo", now=111.0, ttl=10.0)
+        self.assertEqual(collect.call_count, 2)
+
+    def test_zero_ttl_always_recollects(self):
+        cache = {}
+        with mock.patch("pase.live.gitinfo.collect",
+                        return_value={"dirty": False}) as collect:
+            live._cached_git(cache, "/repo", now=100.0)
+            live._cached_git(cache, "/repo", now=101.0)
+        self.assertEqual(collect.call_count, 2)

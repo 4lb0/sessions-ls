@@ -212,7 +212,11 @@ pass.
 
 It opens on the **live** tab (the same sessions as `sl`), with a preview pane.
 `Tab` or `v` switches to **returns** (the checkpoint list); the same key comes
-back. The layout is:
+back. The live tab re-reads `sessions-ls` once per second, like the `sl` picker,
+so status, name, age and pinned order move without pressing `R`. That tick
+never regenerates a summary: summaries change only through the batch worker,
+`r`, or a new cached summary. Git info is reused for ten seconds to keep the
+tick cheap; `R` clears it and recollects everything. The layout is:
 
 ```
 pase   live · 2 sessions · 1 working · 1 awaiting                                  updated 12:03:04
