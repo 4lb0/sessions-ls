@@ -287,7 +287,10 @@ def main(argv: list[str] | None = None) -> int:
         if command == "show":
             session = db.resolve_session(conn, args.id)
             if session is not None:
-                print(live.render_session_show(conn, cfg, session))
+                text = live.render_session_show(conn, cfg, session)
+                print(live.colour_session_document(
+                    text, color=live.stdout_color()
+                ))
                 return 0
             if db.resolve_item(conn, args.id) is None:
                 _warn(f"no such live session or work item: {args.id}")

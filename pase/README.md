@@ -192,8 +192,9 @@ muscle memory, but the documented spelling is `pase returns --all`.
 alternate screen, raw mode, hidden cursor, a header with counts and a clock, a
 dim rule, one-line rows, a preview pane for the selected row, and a footer of
 hints. It requires a terminal on stdin and stdout; otherwise it prints a clear
-message and exits 2. It does **not** run the opportunistic sync on entry, so it
-opens instantly — press `S` for a deterministic pass.
+message and exits 2. It runs a fast deterministic sync once on entry so a
+session just discovered by `sessions-ls` has its rows and events for the detail
+view; press `S` for another pass.
 
 It opens on the **live** tab (the same sessions as `sl`), with a preview pane.
 `Tab` or `v` switches to **returns** (the checkpoint list); the same key comes

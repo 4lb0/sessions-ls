@@ -14,6 +14,8 @@ a session has actually been selected.
 from __future__ import annotations
 
 import os
+import re
+import sys
 import threading
 import time
 from pathlib import Path
@@ -27,6 +29,134 @@ CHECKPOINT_ORIGIN = "checkpoint"
 RECENT_EVENTS = 8
 WHY_LIMIT = 220
 LAST_LIMIT = 220
+
+# ANSI used by the live detail view (``pase show`` and the TUI detail).
+BOLD = "\x1b[1m"
+DIM = "\x1b[2m"
+RESET = "\x1b[0m"
+TITLE_COLOR = "\x1b[1;36m"
+KIND_COLORS = {
+    "opencode": "\x1b[1;36m",
+    "claude": "\x1b[1;35m",
+}
+STATUS_COLORS = {
+    "working": "\x1b[32m",
+    "awaiting": "\x1b[33m",
+    "question": "\x1b[36m",
+    "approval": "\x1b[1;31m",
+    "unknown": DIM,
+}
+EVENT_COLORS = {
+    "assistant": "\x1b[32m",
+    "tool": "\x1b[36m",
+    "you": "\x1b[33m",
+    "user": "\x1b[33m",
+}
+BADGE_COLORS = {
+    "[analyzed]": "\x1b[36m",
+    "[unanalyzed]": "\x1b[33m",
+    "[checkpoint]": "\x1b[32m",
+    "[stale]": DIM,
+    "[legacy]": DIM,
+} 
+
+
+def stdout_color() -> bool:
+    return sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+
+def _paint(text: str, code: str, color: bool = True) -> str:
+    return f"{code}{text}{RESET}" if color else text
+
+
+def _kind_color(kind: str) -> str:
+    return KIND_COLORS.get((kind or "").lower(), TITLE_COLOR)
+
+
+def _header_line(line: str, color: bool) -> str:
+    parts = re.split(r"\s{2,}", line.strip())
+    if len(parts) < 3:
+        return _paint(line.strip(), TITLE_COLOR, color)
+    key, kind, status = parts[0], parts[1], parts[2]
+    out = _paint(key, _kind_color(kind), color)
+    out += "  " + _paint(kind, DIM, color)
+    out += "  " + _paint(status, STATUS_COLORS.get(status, ""), color)
+    for part in parts[3:]:
+        if part.startswith("["):
+            out += "  " + _paint(part, BADGE_COLORS.get(part, DIM), color)
+        else:
+            out += "  " + _paint(part, DIM, color)
+    return out
+
+
+def colour_session_document(text: str, color: bool = True) -> str:
+    """Colour the live detail document (``pase show <session>``).
+
+    The title header, session name, section headings, snapshot labels and
+    event kinds get colours; event text stays readable. Disabled under
+    ``NO_COLOR`` or when stdout is not a TTY.
+    """
+    if not color:
+        return text
+    lines = text.splitlines()
+    out: list[str] = []
+    kind = ""
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped:
+            out.append(line)
+            continue
+        if index == 0:
+            parts = re.split(r"\s{2,}", stripped)
+            kind = parts[1] if len(parts) > 1 else ""
+            out.append(_header_line(line, True))
+            continue
+        if index == 1 and line.startswith("  "):
+            out.append(
+                line[: len(line) - len(line.lstrip())]
+                + _paint(stripped, _kind_color(kind), True)
+            )
+            continue
+        base = stripped
+        tail = ""
+        if base.startswith("Brief  ["):
+            base, tail = base[:5], base[5:]
+        if base in {"Why", "Last events", "Checkpoint", "Brief", "Git",
+                    "Session"}:
+            painted = _paint(base, BOLD + TITLE_COLOR, True)
+            if tail:
+                painted += "  " + _paint(
+                    tail.strip(), BADGE_COLORS.get(tail.strip(), DIM), True
+                )
+            out.append(painted)
+            continue
+        match = re.match(
+            r"^(\s*)(why|done|decisions|remaining|next|class|key|"
+            r"transcript|tmux|pane):\s?(.*)$",
+            line,
+        )
+        if match:
+            indent, label, value = match.groups()
+            out.append(
+                indent + _paint(label + ":", DIM, True) + " " + value
+            )
+            continue
+        match = re.match(
+            r"^(\s*)(\d{2}:\d{2})\s+(you|assistant|tool):\s?(.*)$", line
+        )
+        if match:
+            indent, stamp, label, value = match.groups()
+            out.append(
+                indent
+                + _paint(stamp, DIM, True)
+                + " "
+                + _paint(label + ":", EVENT_COLORS.get(label, DIM), True)
+                + " "
+                + value
+            )
+            continue
+        out.append(line)
+    return "\n".join(out)
 
 
 class SessionNotFound(LookupError):

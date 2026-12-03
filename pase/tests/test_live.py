@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import time
+import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
@@ -572,3 +573,31 @@ class LiveTuiTest(LiveFixture):
         self.assertLessEqual(tui.cell_width(tui.strip_ansi(coloured)), 99)
         with mock.patch.dict("os.environ", {"NO_COLOR": "1"}, clear=False):
             self.assertFalse(tui.color_enabled(self.cfg))
+
+
+class DetailColourTest(unittest.TestCase):
+    def test_live_detail_colours_and_plain_mode(self):
+        text = (
+            "opencode:ses_x  opencode  awaiting  2h  bialet  [analyzed]\n"
+            "  Full security audit\n"
+            "\n"
+            "Why\n"
+            "  @security-audit full\n"
+            "\n"
+            "Last events\n"
+            "  08:39 tool: shell: sleep 120\n"
+            "  08:43 assistant: Full audit complete.\n"
+            "\n"
+            "Brief  [stale]\n"
+            "  why: @security-audit full\n"
+            "  done: four waves\n"
+        )
+        self.assertEqual(live.colour_session_document(text, False), text)
+        coloured = live.colour_session_document(text, True)
+        self.assertIn("\x1b[", coloured)
+        self.assertIn(live.KIND_COLORS["opencode"], coloured)
+        self.assertIn(live.STATUS_COLORS["awaiting"], coloured)
+        self.assertIn(live.EVENT_COLORS["tool"], coloured)
+        self.assertIn(live.EVENT_COLORS["assistant"], coloured)
+        self.assertIn("Full security audit", coloured)
+        self.assertIn("Why", coloured)

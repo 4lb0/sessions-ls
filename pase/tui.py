@@ -1417,6 +1417,16 @@ class PaseTui:
         self.terminal.enter()
         try:
             self._install_signals()
+            if self.conn is not None:
+                # The live list comes from sessions-ls, but detail/briefs need
+                # the session rows and events. Ingest once on entry so a pane
+                # discovered just now is not "no such session" in detail.
+                try:
+                    sync.run(self.cfg, analyze=False, log=lambda *_: None)
+                except sync.LockHeld:
+                    pass
+                except Exception:
+                    pass
             self.refresh_all(clear_cache=True, announce=False)
             self.draw()
             self.start_auto_analysis()
@@ -1717,7 +1727,11 @@ class PaseTui:
         text = state.current_document(self.conn, self.cfg)
         width, _ = terminal_size()
         lines = wrap_text(text, max(1, width - 1))
-        if (self.color and self.tab == "returns"
+        if self.color and self.tab == "live" and state.mode == "detail":
+            lines = live.colour_session_document(
+                "\n".join(lines), True
+            ).splitlines()
+        elif (self.color and self.tab == "returns"
                 and state.mode in ("detail", "resume")):
             view = state.selected_view() or {}
             lines = colour_return_document(
