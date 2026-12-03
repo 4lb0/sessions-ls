@@ -10,8 +10,8 @@ import time
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from pase import checkpoint, cli, db, inbox, sync
-from pase.models import DiscoveredSession
+from pase import analysis, checkpoint, cli, db, inbox, sync
+from pase.models import DiscoveredSession, SnapshotData
 
 from helpers import PaseTest, basic_claude_entries
 
@@ -120,6 +120,38 @@ class CheckpointTest(PaseTest):
         row = db.resolve_session(conn, "claude:s1")
         self.assertEqual(row["work_item_id"], item)
         self.assertEqual(db.resolve_item(conn, item)["origin"], "checkpoint")
+
+    def test_promoting_a_legacy_item_keeps_only_user_fields(self):
+        conn = self.connect()
+        item = db.create_work_item(
+            conn, origin="session", cwd=str(self.tmp),
+            project=self.tmp.name,
+        )
+        conn.execute(
+            "UPDATE work_items SET why_goal='legacy why' WHERE id=?", (item,)
+        )
+        conn.commit()
+        self.add_session(conn, "claude:s1", item_id=item)
+        analysis.insert_snapshot(
+            conn, item, "claude:s1",
+            SnapshotData(
+                why_goal="legacy why", done="agent claims done",
+                decisions="legacy decision", remaining="legacy remaining",
+                next_action="legacy next", classification="likely_complete",
+                source="deterministic", unclear=False,
+            ),
+        )
+        result = self.checkpoint(
+            conn, "real next", why="real why", session_ref="claude:s1"
+        )
+        self.assertEqual(result["id"], item)
+        snapshot = db.latest_snapshot(conn, item)
+        self.assertEqual(snapshot["source"], "user")
+        self.assertEqual(snapshot["why_goal"], "real why")
+        self.assertEqual(snapshot["done"], "")
+        self.assertEqual(snapshot["remaining"], "")
+        self.assertEqual(snapshot["decisions"], "")
+        self.assertEqual(snapshot["classification"], "incomplete")
 
     def test_explicit_unattached_session_is_attached_to_the_new_item(self):
         conn = self.connect()
@@ -282,7 +314,9 @@ class ReturnViewTest(PaseTest):
 
     def test_all_shows_working_items_and_legacy(self):
         conn = self.connect()
-        item = self.checkpoint(conn, "working now", "busy", why="busy why")
+        item = db.create_work_item(
+            conn, origin="session", cwd=str(self.tmp), project="busy"
+        )
         now = int(time.time())
         conn.execute(
             "INSERT INTO sessions (key, kind, session_id, work_item_id, name, "

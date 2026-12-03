@@ -85,6 +85,18 @@ class InboxTest(PaseTest):
         self.assertIn(detached, ids)
         self.assertEqual(len(ids), 2)
 
+    def test_checkpoint_is_visible_while_its_session_is_working(self):
+        conn = self.connect()
+        item = self.add_item(conn, "claude:paused", status="working")
+        conn.execute(
+            "UPDATE work_items SET origin='checkpoint', checkpoint_at=? "
+            "WHERE id=?",
+            (int(time.time()), item),
+        )
+        conn.commit()
+        ids = [view["item"]["id"] for view in inbox.list_views(conn, self.cfg)]
+        self.assertIn(item, ids)
+
     def test_render_is_short_and_marks_legacy(self):
         conn = self.connect()
         self.add_item(conn, "claude:x", source="deterministic")

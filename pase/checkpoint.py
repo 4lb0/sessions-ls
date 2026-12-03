@@ -186,6 +186,14 @@ def record(
     inference_key = attached_key or (pane["key"] if pane is not None else None)
 
     previous = db.latest_snapshot(conn, item_id)
+    # Only a previous *user* checkpoint is authoritative. A legacy/auto
+    # analysis must not leak its claims (done/remaining/classification) into
+    # the user's checkpoint.
+    prev_user = (
+        previous
+        if previous is not None and previous["source"] == SOURCE_USER
+        else None
+    )
     inferred_why = _session_first_prompt(conn, inference_key)
     why_value = (
         " ".join(why.split()) if why is not None and why.strip()
@@ -197,26 +205,22 @@ def record(
     )
     done_value = (
         " ".join(done.split()) if done is not None and done.strip()
-        else ((previous["done"] if previous is not None else "") or "").strip()
+        else ((prev_user["done"] if prev_user is not None else "") or "").strip()
     )
     remaining_value = (
         " ".join(remaining.split())
         if remaining is not None and remaining.strip()
-        else ((previous["remaining"] if previous is not None else "") or "").strip()
+        else (
+            (prev_user["remaining"] if prev_user is not None else "") or ""
+        ).strip()
     )
     decisions_value = (
-        (previous["decisions"] if previous is not None else "") or ""
+        (prev_user["decisions"] if prev_user is not None else "") or ""
     ).strip()
     unclear = not bool(why_value)
-    classification = (
-        "needs_decision"
-        if blocked
-        else (
-            previous["classification"]
-            if previous is not None and previous["classification"]
-            else "incomplete"
-        )
-    )
+    # A checkpoint with a concrete next action is incomplete by definition;
+    # do not inherit a stale classification from an earlier snapshot.
+    classification = "needs_decision" if blocked else "incomplete"
     git = gitinfo.collect(cwd)
 
     snap = SnapshotData(

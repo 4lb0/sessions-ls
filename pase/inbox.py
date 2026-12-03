@@ -176,9 +176,14 @@ def list_views(
             ):
                 continue
             live = [s for s, det in zip(view["sessions"], view["detached"]) if not det]
-            if (cfg.hide_working and live and all(
-                s["status"] == "working" for s in live
-            ) and not view["blocked"]):
+            # A checkpoint is the user deliberately pausing: show it even if
+            # the agent happens to still be running. hide_working is for the
+            # auto/legacy items we do not want to surface unprompted.
+            if (cfg.hide_working
+                    and (item["origin"] or "") != "checkpoint"
+                    and live
+                    and all(s["status"] == "working" for s in live)
+                    and not view["blocked"]):
                 continue
         views.append(view)
 
