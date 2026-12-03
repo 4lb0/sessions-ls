@@ -8,10 +8,14 @@ snapshot in place and the queue row pending for a later sync.
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import subprocess
 import urllib.error
 import urllib.request
 
 from . import db, gitinfo, preprocess
+from .config import BACKEND_DEFAULTS, resolve_api_key
 from .models import (
     CLASSIFICATIONS,
     DEFAULT_CLASSIFICATION,
@@ -95,6 +99,10 @@ STRICT_RETRY = (
     "why_goal, done, decisions, remaining, next_action, classification, "
     "unclear. Every text field must be a string and unclear must be a boolean."
 )
+
+# The OpenCode CLI brings its own system prompt and tools; make the analyst
+# contract unambiguous without relying on it honouring a system role.
+OPENCODE_DIRECTIVE = "Do not use tools. Return only the requested JSON."
 
 
 class LLMUnavailable(RuntimeError):
@@ -478,26 +486,52 @@ def prompt_body(conn) -> str:
 
 
 def analyze(conn, cfg, item, session, upto_event_id: int, now_ts=None) -> SnapshotData:
+    """Analyze one session inside its work item (the queue path)."""
     groups = _item_groups(conn, item["id"], session["key"], upto_event_id)
+    previous = db.latest_snapshot(conn, item["id"])
+    return analyze_groups(
+        conn, cfg, session, groups, item=item, previous=previous
+    )
+
+
+def analyze_session(conn, cfg, session) -> SnapshotData:
+    """Analyze one stored session on demand (``pase analyze``).
+
+    Independent of ``analysis_queue`` and of any work item: the digest is the
+    session's own stored events, and a previous snapshot is supplied only when
+    the session is already attached to an item.
+    """
+    events = load_digest_events(conn, session["key"])
+    if not events:
+        raise LLMInvalid(
+            f"no stored transcript events for {session['key']}; run `pase sync`"
+        )
+    item = None
+    previous = None
+    if session["work_item_id"]:
+        item = conn.execute(
+            "SELECT * FROM work_items WHERE id=?", (session["work_item_id"],)
+        ).fetchone()
+        if item is not None:
+            previous = db.latest_snapshot(conn, item["id"])
+    return analyze_groups(
+        conn, cfg, session, [(session, events)], item=item, previous=previous
+    )
+
+
+def analyze_groups(conn, cfg, session, groups, item=None,
+                   previous=None) -> SnapshotData:
+    """Run the analyst prompt/schema/retry over pre-built event groups.
+
+    ``groups`` is a list of ``(session_row, events)``; the shared work-item
+    path passes every attached session, while ``analyze_session`` passes one.
+    """
     events = _latest_events(groups)
     original_why = _original_why(conn, item, groups)
     item_upto = _item_max_event(conn, groups)
     digest = build_item_digest(groups, cfg.max_digest_chars)
     git = gitinfo.collect(session["cwd"])
-    previous = db.latest_snapshot(conn, item["id"])
-
-    previous_payload = {}
-    if previous is not None:
-        previous_payload = {
-            "why_goal": _clip(previous["why_goal"], 150),
-            "done": _clip(previous["done"], 150),
-            "decisions": _clip(previous["decisions"], 150),
-            "remaining": _clip(previous["remaining"], 150),
-            "next_action": _clip(previous["next_action"], 150),
-            "classification": previous["classification"],
-            "unclear": bool(previous["unclear"]),
-            "source": previous["source"],
-        }
+    previous_payload = _previous_payload(previous)
 
     body = prompt_body(conn)
     body = body.replace(
@@ -549,6 +583,21 @@ def analyze(conn, cfg, item, session, upto_event_id: int, now_ts=None) -> Snapsh
     return snapshot
 
 
+def _previous_payload(previous) -> dict:
+    if previous is None:
+        return {}
+    return {
+        "why_goal": _clip(previous["why_goal"], 150),
+        "done": _clip(previous["done"], 150),
+        "decisions": _clip(previous["decisions"], 150),
+        "remaining": _clip(previous["remaining"], 150),
+        "next_action": _clip(previous["next_action"], 150),
+        "classification": previous["classification"],
+        "unclear": bool(previous["unclear"]),
+        "source": previous["source"],
+    }
+
+
 def _clip(text, limit: int) -> str:
     text = " ".join(str(text or "").split())
     if len(text) <= limit:
@@ -556,7 +605,64 @@ def _clip(text, limit: int) -> str:
     return text[: max(0, limit - 1)].rstrip() + "…"
 
 
+def _backend(cfg) -> str:
+    backend = (getattr(cfg, "llm_backend", "ollama") or "ollama").strip().lower()
+    if backend not in BACKEND_DEFAULTS:
+        raise LLMUnavailable(
+            f"unknown llm backend {backend!r} (use ollama, deepseek or opencode)"
+        )
+    return backend
+
+
+def _api_key(cfg) -> str:
+    return resolve_api_key(
+        _backend(cfg),
+        getattr(cfg, "llm_api_key", "") or "",
+        getattr(cfg, "llm_api_key_env", "") or "",
+    )
+
+
+def preflight(cfg) -> None:
+    """Fail once, before a batch, when the backend cannot possibly work.
+
+    Without this, `pase analyze` over N sessions prints the same missing-key
+    or missing-binary warning N times.
+    """
+    if getattr(cfg, "no_llm", False):
+        raise LLMUnavailable(
+            "LLM is disabled ([llm] enabled=false); `pase analyze` needs an "
+            "available backend"
+        )
+    backend = _backend(cfg)
+    if backend == "deepseek" and not _api_key(cfg):
+        env_name = (
+            getattr(cfg, "llm_api_key_env", "") or "DEEPSEEK_API_KEY"
+        ).strip() or "DEEPSEEK_API_KEY"
+        raise LLMUnavailable(
+            f"{env_name} is not set (export it or set [llm] api_key)"
+        )
+    if backend == "opencode":
+        binary = (getattr(cfg, "opencode_bin", "") or "opencode").strip()
+        if shutil.which(binary) is None:
+            raise LLMUnavailable(f"opencode CLI not found: {binary}")
+
+
 def _chat(cfg, messages: list[dict]) -> str:
+    """The one LLM entry point: dispatch to the configured backend."""
+    backend = _backend(cfg)
+    if backend == "opencode":
+        return _chat_opencode(cfg, messages)
+    return _chat_openai(cfg, messages, backend)
+
+
+def _chat_openai(cfg, messages: list[dict], backend: str) -> str:
+    if backend == "deepseek" and not _api_key(cfg):
+        env_name = (
+            getattr(cfg, "llm_api_key_env", "") or "DEEPSEEK_API_KEY"
+        ).strip() or "DEEPSEEK_API_KEY"
+        raise LLMUnavailable(
+            f"{env_name} is not set (export it or set [llm] api_key)"
+        )
     url = cfg.llm_base_url.rstrip("/") + "/chat/completions"
     payload = {
         "model": cfg.llm_model,
@@ -587,11 +693,93 @@ def _chat(cfg, messages: list[dict]) -> str:
     return content
 
 
-def _post(cfg, url: str, payload: dict, allow_schema_fallback: bool = True) -> bytes:
+def _chat_opencode(cfg, messages: list[dict]) -> str:
+    """Run the OpenCode CLI and concatenate its JSONL text parts.
+
+    ``--archived`` keeps the run out of the user's session lists. PASE never
+    reads OpenCode's auth files or database: authentication is the CLI's job.
+    """
+    prompt = OPENCODE_DIRECTIVE + "\n\n" + "\n\n".join(
+        str(message.get("content") or "")
+        for message in messages if message.get("content")
+    )
+    binary = (getattr(cfg, "opencode_bin", "") or "opencode").strip() or "opencode"
+    command = [binary, "run", "--format", "json", "--archived"]
+    model = (getattr(cfg, "llm_model", "") or "").strip()
+    if model:
+        command.extend(["--model", model])
+    command.append(prompt)
+
+    timeout = max(0.1, float(getattr(cfg, "llm_timeout", 60.0) or 60.0))
+    try:
+        proc = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+        )
+    except subprocess.TimeoutExpired:
+        raise LLMUnavailable(
+            f"opencode timed out after {timeout:g}s"
+        ) from None
+    except FileNotFoundError as exc:
+        raise LLMUnavailable(f"opencode binary not found: {binary}") from exc
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise LLMUnavailable(f"could not run opencode: {exc}") from exc
+
+    if proc.returncode != 0:
+        detail = _stderr_tail(proc.stderr)
+        raise LLMUnavailable(
+            f"opencode exited with {proc.returncode}"
+            + (f": {detail}" if detail else "")
+        )
+    text = parse_opencode_jsonl(proc.stdout)
+    if not text.strip():
+        detail = _stderr_tail(proc.stderr)
+        raise LLMInvalid(
+            "opencode returned no text" + (f" (stderr: {detail})" if detail else "")
+        )
+    return text
+
+
+def parse_opencode_jsonl(stdout: str) -> str:
+    """Concatenate ``{"type":"text","part":{"type":"text","text":…}}`` lines."""
+    chunks: list[str] = []
+    for line in (stdout or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "text":
+            continue
+        part = event.get("part")
+        if not isinstance(part, dict) or part.get("type") != "text":
+            continue
+        text = part.get("text")
+        if isinstance(text, str):
+            chunks.append(text)
+    return "".join(chunks)
+
+
+def _stderr_tail(stderr: str | None, limit: int = 300) -> str:
+    text = (stderr or "").strip()
+    if not text:
+        return ""
+    return "\n".join(text.splitlines()[-3:])[-limit:]
+
+
+def _post(cfg, url: str, payload: dict, allow_schema_fallback: bool = True,
+          api_key: str | None = None) -> bytes:
+    if api_key is None:
+        api_key = _api_key(cfg)
     data = json.dumps(payload).encode("utf-8")
     headers = {"Content-Type": "application/json"}
-    if cfg.llm_api_key:
-        headers["Authorization"] = "Bearer " + cfg.llm_api_key
+    if api_key:
+        headers["Authorization"] = "Bearer " + api_key
     request = urllib.request.Request(url, data=data, headers=headers, method="POST")
     try:
         with urllib.request.urlopen(request, timeout=cfg.llm_timeout) as response:
@@ -609,7 +797,10 @@ def _post(cfg, url: str, payload: dict, allow_schema_fallback: bool = True) -> b
                     "role": "system",
                     "content": "Return only one JSON object with the required keys.",
                 }]
-                return _post(cfg, url, relaxed, allow_schema_fallback=False)
+                return _post(
+                    cfg, url, relaxed, allow_schema_fallback=False,
+                    api_key=api_key,
+                )
             raise LLMUnavailable(f"HTTP {exc.code}: {exc.reason}") from exc
         finally:
             # HTTPError is a file-like wrapper; leaving it open leaks a socket

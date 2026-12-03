@@ -41,8 +41,8 @@ commits, or marks work done on its own.
 - Python 3.11+ (uses `tomllib`); standard library only, nothing to pip install.
 - `sessions-ls` (`PASE_SESSIONS_LS`, `PATH`, or `./sessions-ls` at the repo root).
 - Optional: a terminal for `pase tui`, `tmux` (for the jump command), `git`
-  (ground truth), Ollama or any OpenAI-compatible endpoint (for opt-in LLM
-  snapshots).
+  (ground truth), and a backend for opt-in LLM snapshots: Ollama or any
+  OpenAI-compatible endpoint, the DeepSeek API, or the OpenCode CLI.
 
 ## Install
 
@@ -82,6 +82,8 @@ pase unlink <session>
 pase merge <source> <target>
 pase split <id> <session>
 pase sync [--analyze] [--watch] [--interval N]
+pase analyze [--backend ollama|deepseek|opencode] [--model M] [--session REF]
+             [--all] [--save] [--json] [--timeout S]
 pase tui                   # optional full-screen return view (needs a TTY)
 ```
 
@@ -338,7 +340,89 @@ Decisions, Remaining, Next action, session refs (key, transcript path,
 `tmux switch-client -t …`) and a plain continuation prompt. It works for a
 checkpoint with no session attached. It never launches anything.
 
-## Local LLM (Ollama)
+## Explicit analysis: `pase analyze`
+
+`pase sync --analyze` works on the queued checkpoint path. `pase analyze` is
+the explicit counterpart for sessions that are *open right now*:
+
+```bash
+pase analyze                          # awaiting/question/approval/unknown
+pase analyze --all                    # also sessions still working
+pase analyze --session claude:abc123  # exactly one tracked session
+pase analyze --json                   # machine-readable report
+pase analyze --save                   # persist a snapshot on an analysis item
+pase analyze --backend deepseek       # per-run backend override
+pase analyze --backend opencode --model deepseek/deepseek-v4-pro
+```
+
+Selection is read from the state DB after the usual opportunistic sync. The
+default includes live sessions whose status is `awaiting`, `question`,
+`approval` or `unknown`; `--all` adds `working`. `--session` resolves a live or
+detached tracked session by key, bare id or unique prefix. Sessions without a
+`session_id` are skipped with a warning. If nothing is selected the command
+prints `No open sessions to analyze.` and never calls the model. Use
+`--no-sync` to work only from what is already stored.
+
+For each selected session it builds a bounded digest from the stored events,
+read-only git state, and the previous snapshot when the session is attached to
+an item, then runs the same analyst prompt/schema/coercion/retry path as sync.
+The plain report shows key, project, status, why, done, decisions, remaining,
+next action and classification. `--json` returns the same fields plus
+`saved_item` (and `error` for a failed session).
+
+`--save` is deliberately conservative:
+
+- a session attached to a checkpointed item (`origin='checkpoint'`) is **not**
+  overwritten — checkpoints are authoritative — and the command says so;
+- a session already attached to an analysis item appends the snapshot;
+- otherwise a new work item with `origin='analysis'` is created, the session is
+  attached to it and the snapshot is stored with `source='llm'`.
+
+Analysis items are hidden from the default `pase` view and shown by
+`pase --all` with an `[analysis]` badge. Failures are isolated per session
+(one broken session does not stop the rest); the exit code is 1 only when every
+selected session failed or the backend is unavailable. Calls are sequential,
+one session at a time. `pase analyze` never runs automatically from `pase` or
+`pase tui`.
+
+## LLM backends
+
+`analysis._chat` is the single entry point and dispatches on
+`[llm] backend`:
+
+| Backend | Transport | Default model | Key |
+| --- | --- | --- | --- |
+| `ollama` (default) | `POST {base_url}/chat/completions` | `gemma3:1b` | `[llm] api_key` / `PASE_LLM_API_KEY` (optional) |
+| `deepseek` | `POST https://api.deepseek.com/chat/completions` | `deepseek-flash` (or `deepseek-v4-pro`) | `[llm] api_key` or `DEEPSEEK_API_KEY` |
+| `opencode` | `opencode run --format json --archived --model …` | `opencode-go/deepseek-v4.1-flash` | OpenCode's own stored auth |
+
+`PASE_LLM_BACKEND`, `PASE_LLM_MODEL`, `PASE_LLM_BASE_URL` and
+`PASE_LLM_API_KEY` override the file. `pase analyze --backend/--model` override
+the config for that run only; `pase sync --analyze` always uses the configured
+backend.
+
+- **ollama** also covers llama.cpp, LM Studio and generic OpenAI-compatible
+  endpoints. The request keeps the strict `json_schema` response format, with
+  the existing one-shot relaxed retry for servers that reject it.
+- **deepseek** is the hosted API. If no key is configured it raises
+  `DEEPSEEK_API_KEY is not set (export it or set [llm] api_key)` before making
+  a request. **Privacy:** the bounded digest (user prompts, assistant prose and
+  one-line tool summaries) and the compact git summary are sent to
+  `api.deepseek.com`.
+- **opencode** shells out, no SDK: `opencode run --format json --archived
+  --model <model> <prompt>` with no shell, a timeout and `stdin` closed. The
+  prompt is prefixed with `Do not use tools. Return only the requested JSON.`
+  and the answer is the concatenation of the JSONL `text` parts. Other models
+  that work on this machine: `deepseek/deepseek-v4-pro` (uses OpenCode's stored
+  DeepSeek auth) and `opencode/deepseek-v4.1-flash`. Set `[llm] opencode_bin`
+  if the binary is not on `PATH`. PASE never reads OpenCode's auth files or DB;
+  **each run creates an archived OpenCode session** as a side effect (archived
+  so it stays out of the session lists).
+
+If `[llm] enabled = false` (or `PASE_NO_LLM=1`), `pase analyze` fails clearly
+without calling anything and sync keeps writing deterministic snapshots.
+
+### Ollama defaults
 
 The OpenAI-compatible call goes to `POST {base_url}/chat/completions` with a
 strict `response_format: json_schema` (the five fields as strings,
@@ -350,6 +434,7 @@ Defaults match the local Ollama setup:
 
 ```toml
 [llm]
+backend = "ollama"
 base_url = "http://127.0.0.1:11434/v1"
 model = "gemma3:1b"
 api_key = "ollama"          # optional for local Ollama
@@ -358,8 +443,28 @@ max_digest_chars = 6000
 enabled = true
 ```
 
-`pase/contrib/config.toml.example` is the full file, including `[discovery]`,
-`[sync]` and `[inbox]`.
+DeepSeek and OpenCode are one block away. Replace the whole `[llm]` block
+(leaving Ollama's `base_url`/`model` while switching backend would point the new
+backend at the old endpoint):
+
+```toml
+[llm]
+backend = "deepseek"
+base_url = "https://api.deepseek.com"
+model = "deepseek-flash"
+api_key_env = "DEEPSEEK_API_KEY"
+```
+
+```toml
+[llm]
+backend = "opencode"
+model = "opencode-go/deepseek-v4.1-flash"
+opencode_bin = "opencode"
+# Each run creates an archived OpenCode session.
+```
+
+`pase/contrib/config.toml.example` is the full file with commented blocks for
+all three backends, plus `[discovery]`, `[sync]` and `[inbox]`.
 
 ### The 2k-context constraint (important)
 
@@ -396,9 +501,9 @@ as progress (the previous done is kept), invalid classifications fall back to
 resume hint. Malformed output is retried once with a stricter instruction; if it
 still fails, the previous snapshot is kept and the queue row stays pending.
 
-Environment overrides (win over the file): `PASE_LLM_BASE_URL`,
-`PASE_LLM_MODEL`, `PASE_LLM_API_KEY`, `PASE_NO_LLM`, `PASE_LLM_TIMEOUT`,
-`PASE_LLM_RETRY_SECONDS`, `PASE_LLM_MAX_ATTEMPTS`, `PASE_MAX_DIGEST_CHARS`,
+Environment overrides (win over the file): `PASE_LLM_BACKEND`,
+`PASE_LLM_BASE_URL`, `PASE_LLM_MODEL`, `PASE_LLM_API_KEY`, `PASE_NO_LLM`,
+`PASE_LLM_TIMEOUT`, `PASE_LLM_RETRY_SECONDS`, `PASE_LLM_MAX_ATTEMPTS`, `PASE_MAX_DIGEST_CHARS`,
 `PASE_DB`, `PASE_CONFIG`, `PASE_SESSIONS_LS`,
 `PASE_CLAUDE_DIR`, `PASE_OPENCODE_DB`, `PASE_WATCH_INTERVAL`,
 `PASE_HIDE_WORKING`, `PASE_ONLY_CHECKPOINTED`, `PASE_MAX_ROWS`,

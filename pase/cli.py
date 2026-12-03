@@ -8,8 +8,8 @@ import sqlite3
 import sys
 import time
 
-from . import analysis, checkpoint, db, inbox, sync
-from .config import ConfigError, load_config
+from . import analysis, checkpoint, db, inbox, live, sync
+from .config import ConfigError, load_config, override_backend
 from .models import ITEM_ACTIVE, ITEM_DISMISSED, ITEM_DONE
 
 
@@ -110,6 +110,31 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--analyze", action="store_true",
                    help="also run the opt-in LLM analysis queue")
 
+    p = sub.add_parser(
+        "analyze", parents=[common],
+        help="analyze currently open sessions with the LLM (explicit, opt-in)",
+        description="Analyze open/live sessions on demand. Sends a bounded "
+                    "digest to the configured backend: api.deepseek.com with "
+                    "--backend deepseek, the OpenCode CLI with --backend "
+                    "opencode (each run creates an archived session), or "
+                    "local Ollama by default.",
+    )
+    p.add_argument("--backend", choices=("ollama", "deepseek", "opencode"),
+                   default=None,
+                   help="override [llm] backend for this run")
+    p.add_argument("--model", default=None,
+                   help="override the model for this run")
+    p.add_argument("--session", default=None,
+                   help="analyze one tracked session (kind:id or id)")
+    p.add_argument("--all", action="store_true",
+                   help="include live sessions still working")
+    p.add_argument("--save", action="store_true",
+                   help="store the snapshot on an analysis work item")
+    p.add_argument("--json", action="store_true",
+                   help="emit the report as JSON")
+    p.add_argument("--timeout", type=float, default=None,
+                   help="per-call timeout in seconds (default [llm] timeout)")
+
     sub.add_parser(
         "tui", parents=[common],
         help="interactive full-screen return view (requires a TTY)",
@@ -183,6 +208,20 @@ def main(argv: list[str] | None = None) -> int:
         print(f"pase: error: {exc}", file=sys.stderr)
         return 2
 
+    # Per-run overrides must also apply to the opportunistic sync that runs
+    # before `pase analyze`, not only to the explicit pass.
+    if command == "analyze":
+        try:
+            override_backend(
+                cfg, getattr(args, "backend", None),
+                getattr(args, "model", None),
+            )
+        except ConfigError as exc:
+            _warn(str(exc))
+            return 2
+        if getattr(args, "timeout", None) is not None:
+            cfg.llm_timeout = max(0.1, float(args.timeout))
+
     if command not in ("sync", "tui") and not no_sync:
         _auto_sync(cfg)
 
@@ -249,6 +288,8 @@ def main(argv: list[str] | None = None) -> int:
                 args.analyze or getattr(cfg, "sync_auto_analyze", False)
             )
             return _sync(cfg, args.watch, args.interval, analyze=analyze)
+        if command == "analyze":
+            return _analyze(conn, cfg, args)
         if command == "tui":
             from . import tui
 
@@ -538,6 +579,83 @@ def _split(conn, cfg, item_id: str, session_ref: str) -> int:
     analysis.ensure_deterministic_snapshot(conn, cfg, session["key"], new_item, upto)
     print(f"{session['key']} split from {item['id']} into {new_item}")
     return 0
+
+
+def _analyze(conn, cfg, args) -> int:
+    """Explicit analysis of currently open sessions; one LLM call at a time."""
+    try:
+        selected, skipped = live.select_sessions(
+            conn, getattr(args, "session", None), bool(args.all)
+        )
+    except live.SessionNotFound:
+        _warn(f"no such session: {args.session}")
+        return 1
+
+    for key in skipped:
+        _warn(f"skipping {key}: session has no session_id")
+
+    if not selected:
+        if getattr(args, "json", False):
+            print(json.dumps({
+                "backend": cfg.llm_backend,
+                "model": cfg.llm_model,
+                "count": 0,
+                "failed": 0,
+                "sessions": [],
+            }, indent=2, ensure_ascii=False))
+        else:
+            print("No open sessions to analyze.")
+        return 1 if skipped else 0
+
+    try:
+        analysis.preflight(cfg)
+    except analysis.LLMUnavailable as exc:
+        _warn(str(exc))
+        return 1
+
+    payloads: list[dict] = []
+    failures = 0
+    for session in selected:
+        try:
+            snapshot = analysis.analyze_session(conn, cfg, session)
+        except (analysis.LLMUnavailable, analysis.LLMInvalid) as exc:
+            failures += 1
+            payload = live.report_payload(session, error=str(exc))
+            payloads.append(payload)
+            if not args.json:
+                print(live.render_result(payload))
+            _warn(f"{session['key']}: {exc}")
+            continue
+        except Exception as exc:  # one broken session never stops the rest
+            failures += 1
+            payload = live.report_payload(
+                session, error=f"unexpected: {exc}"
+            )
+            payloads.append(payload)
+            if not args.json:
+                print(live.render_result(payload))
+            _warn(f"{session['key']}: analysis failed: {exc}")
+            continue
+
+        saved_item = None
+        if args.save:
+            saved_item, note = live.save_snapshot(conn, session, snapshot)
+            if note:
+                _warn(f"{session['key']}: {note}")
+        payload = live.report_payload(session, snapshot, saved_item)
+        payloads.append(payload)
+        if not args.json:
+            print(live.render_result(payload))
+
+    if args.json:
+        print(json.dumps({
+            "backend": cfg.llm_backend,
+            "model": cfg.llm_model,
+            "count": len(payloads) - failures,
+            "failed": failures,
+            "sessions": payloads,
+        }, indent=2, ensure_ascii=False))
+    return 1 if failures == len(selected) else 0
 
 
 def _sync(cfg, watch: bool, interval: int | None,

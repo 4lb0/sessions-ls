@@ -63,6 +63,8 @@ def _badges(view: dict) -> list[str]:
         badges.append("[blocked]")
     if view["unclear"]:
         badges.append("[unclear]")
+    if view.get("origin") == "analysis":
+        badges.append("[analysis]")
     if view["legacy"]:
         badges.append("[legacy]")
     if view["stale"]:
@@ -93,7 +95,10 @@ def build_view(conn, item, now: float) -> dict | None:
         snapshot["classification"] if snapshot is not None else DEFAULT_CLASSIFICATION
     )
     unclear = bool(snapshot["unclear"]) if snapshot is not None else not bool(why)
-    legacy = not _checkpointed(conn, item)
+    origin = item["origin"] or LEGACY_ORIGIN
+    # ``legacy`` means the old session auto-flow; analysis items are tracked
+    # separately and get their own ``[analysis]`` badge.
+    legacy = origin == LEGACY_ORIGIN and not _checkpointed(conn, item)
     stale = bool(checkpoint_at) and (now - checkpoint_at) > STALE_SECONDS
     view = {
         "item": item,
@@ -109,7 +114,7 @@ def build_view(conn, item, now: float) -> dict | None:
             (s["cwd"] for s in sessions if s["cwd"]), ""
         ),
         "checkpoint_at": checkpoint_at,
-        "origin": item["origin"] or LEGACY_ORIGIN,
+        "origin": origin,
         "legacy": legacy,
         "blocked": bool(item["blocked"]),
         "stale": stale,
@@ -152,6 +157,10 @@ def list_views(
                 continue
         view = build_view(conn, item, now)
         if view is None:
+            continue
+        if not show_all and view["origin"] == "analysis":
+            # Explicit `pase analyze --save` items are opt-in evidence, never
+            # part of the default return list. `pase --all` shows them.
             continue
         if not include_closed and not show_all and only_checkpointed:
             # The return view is deliberately short: only deliberate

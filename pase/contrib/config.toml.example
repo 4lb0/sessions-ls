@@ -7,9 +7,32 @@
 # small (6000 chars ≈ 1500 tokens). See pase/README.md to raise it.
 
 [llm]
-base_url = "http://127.0.0.1:11434/v1"
-model = "gemma3:1b"
-api_key = "ollama"          # optional for local Ollama
+# Pick one backend. Default: "ollama". Uncomment exactly one block below.
+# Environment overrides win: PASE_LLM_BACKEND, PASE_LLM_MODEL,
+# PASE_LLM_BASE_URL, PASE_LLM_API_KEY.
+# backend = "ollama"
+
+# --- ollama / generic OpenAI-compatible (default) --------------------------
+# base_url = "http://127.0.0.1:11434/v1"
+# model = "gemma3:1b"
+# api_key = "ollama"          # optional for local Ollama
+
+# --- deepseek --------------------------------------------------------------
+# backend = "deepseek"
+# base_url = "https://api.deepseek.com"
+# model = "deepseek-flash"   # deepseek-v4-pro is also valid
+# api_key_env = "DEEPSEEK_API_KEY"
+# api_key = ""               # alternatively set the key here
+# Privacy: the bounded digest is sent to api.deepseek.com.
+
+# --- opencode CLI ----------------------------------------------------------
+# backend = "opencode"
+# model = "opencode-go/deepseek-v4.1-flash"
+# Also valid: "deepseek/deepseek-v4-pro" (uses the auth stored in OpenCode)
+# and "opencode/deepseek-v4.1-flash".
+# opencode_bin = "opencode"
+# Each run creates an archived OpenCode session (it stays out of session lists).
+
 timeout = 60
 max_digest_chars = 6000
 retry_seconds = 300         # backoff between failed analyses

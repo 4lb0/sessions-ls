@@ -68,6 +68,7 @@ BADGE_COLORS = {
     "[blocked]": "\x1b[1;31m",
     "[unclear]": "\x1b[33m",
     "[legacy]": "\x1b[2m",
+    "[analysis]": "\x1b[36m",
     "[stale]": "\x1b[2m",
 }
 
@@ -246,6 +247,8 @@ def view_badges(view: dict) -> list[str]:
         result.append("[blocked]")
     if _value(view, "unclear", False):
         result.append("[unclear]")
+    if _value(view, "origin", "") == "analysis":
+        result.append("[analysis]")
     if _value(view, "legacy", False):
         result.append("[legacy]")
     if _value(view, "stale", False):
@@ -782,7 +785,7 @@ HELP_LINES = (
     "  Enter          resume briefing (cached)",
     "  r              full detail: snapshot, sessions, live git",
     "  c              copy the continuation prompt",
-    "  a              toggle --all (legacy items included)",
+    "  a              toggle --all (legacy/analysis items included)",
     "  R              re-read the database and git",
     "  S              run a deterministic sync (never the LLM)",
     "  ?              this help",
