@@ -29,8 +29,9 @@ class LockHeld(RuntimeError):
 class SyncLock:
     """O_EXCL pid lock with stale-pid reclamation."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, label: str = "sync"):
         self.path = Path(path)
+        self.label = label
         self.owned = False
         self.token = f"{os.getpid()} {time.time():.0f}"
 
@@ -47,7 +48,9 @@ class SyncLock:
                 return self
             except FileExistsError:
                 if self._is_live():
-                    raise LockHeld(f"sync already running (pid in {self.path})")
+                    raise LockHeld(
+                        f"{self.label} already running (pid in {self.path})"
+                    )
                 try:
                     self.path.unlink()
                 except FileNotFoundError:

@@ -14,9 +14,11 @@ a session has actually been selected.
 from __future__ import annotations
 
 import os
+import threading
 import time
+from pathlib import Path
 
-from . import db, gitinfo, sessions_ls
+from . import analysis, db, gitinfo, sessions_ls, sync
 from .models import ATTENTION_STATUSES, SOURCE_LLM
 from .readers.base import clean_text
 
@@ -398,8 +400,8 @@ def render(views: dict) -> str:
     if any("[unanalyzed]" in v["badges"] for v in sessions):
         lines.append("")
         lines.append(
-            "  fill next actions: `pase analyze --all` "
-            "(or press r in `pase tui`)"
+            "  fill next actions: open `pase tui` (automatic), run "
+            "`pase analyze --pending`, or press r on a session"
         )
     return "\n".join(lines)
 
@@ -540,6 +542,284 @@ def select_sessions(conn, session_ref: str | None = None,
             continue
         selected.append(row)
     return selected, skipped
+
+
+PENDING_ORDER = "ORDER BY COALESCE(s.last_activity, s.last_seen, 0) DESC, s.key ASC"
+
+
+def pending_sessions(conn, cfg) -> list:
+    """Live sessions that need a brief right now.
+
+    A session is pending when it is live (``detached=0``) and either:
+
+    * it has no ``session_briefs`` row (a ``working`` session is included only
+      when ``[live] auto_analyze_working`` is true; it is analyzed once), or
+    * its brief is stale (the latest stored event is newer than the brief's
+      ``upto_event_id``) and the session is **not** working. A working session
+      is never re-analyzed while it keeps producing events; it is picked up when
+      it stops.
+
+    Sessions without a ``session_id`` cannot be read and are skipped. Detached
+    sessions are not "live" and never enter the automatic set.
+    """
+    include_working = getattr(cfg, "live_auto_analyze_working", True)
+    rows = conn.execute(
+        "SELECT s.*, b.session_key AS brief_key, "
+        "b.upto_event_id AS brief_upto, "
+        "COALESCE((SELECT MAX(e.id) FROM events e "
+        "          WHERE e.session_key=s.key), 0) AS max_event "
+        "FROM sessions s LEFT JOIN session_briefs b ON b.session_key=s.key "
+        "WHERE s.detached=0 AND TRIM(COALESCE(s.session_id, ''))<>'' "
+        + PENDING_ORDER
+    ).fetchall()
+
+    pending: list = []
+    for row in rows:
+        working = (row["status"] or "") == "working"
+        if row["brief_key"] is None:
+            if working and not include_working:
+                continue
+            pending.append(row)
+            continue
+        if int(row["max_event"] or 0) <= int(row["brief_upto"] or 0):
+            continue
+        if working:
+            continue
+        pending.append(row)
+    return pending
+
+
+class BriefLock(sync.SyncLock):
+    """The shared ``<state.db>.brief.lock`` for every automatic analyzer."""
+
+    def __init__(self, cfg):
+        db_path = Path(cfg.db_path).expanduser()
+        super().__init__(
+            db_path.with_name(db_path.name + ".brief.lock"),
+            label="analysis",
+        )
+
+
+def analyze_pending(
+    conn,
+    cfg,
+    analyzer=None,
+    stop_event: threading.Event | None = None,
+    progress=None,
+    log=None,
+) -> dict:
+    """Analyze the pending live sessions once, sequentially, under the lock.
+
+    ``analyzer`` defaults to :func:`analysis.analyze_session`; tests inject a
+    fake so no model is called. Each successful snapshot is written to
+    ``session_briefs`` — this path never creates a work item or a snapshot row.
+
+    Returns a small report with ``total``, ``done``, ``failed``, ``written``,
+    ``results`` and, when the backend goes away mid-run, ``error`` +
+    ``backend_unavailable`` (processing stops instead of retrying).
+    """
+    analyzer = analyzer or analysis.analyze_session
+    log = log or (lambda *_: None)
+    report = {
+        "total": 0,
+        "done": 0,
+        "failed": 0,
+        "written": [],
+        "results": [],
+        "error": None,
+        "backend_unavailable": False,
+        "stopped": False,
+    }
+    with BriefLock(cfg):
+        sessions = pending_sessions(conn, cfg)
+        report["total"] = len(sessions)
+        if not sessions:
+            return report
+        try:
+            analysis.preflight(cfg)
+        except analysis.LLMUnavailable as exc:
+            report["error"] = str(exc)
+            report["backend_unavailable"] = True
+            return report
+
+        for session in sessions:
+            if stop_event is not None and stop_event.is_set():
+                report["stopped"] = True
+                break
+            key = session["key"]
+            try:
+                snapshot = analyzer(conn, cfg, session)
+            except analysis.LLMUnavailable as exc:
+                # The backend went away: leave the remaining briefs untouched
+                # and stop. A later run (or the next TUI session) retries once.
+                report["error"] = f"{key}: {exc}"
+                report["backend_unavailable"] = True
+                log(f"analysis stopped ({key}): {exc}")
+                break
+            except analysis.LLMInvalid as exc:
+                # One session's model reply was unusable; the endpoint is still
+                # there, so keep going with the rest of the batch.
+                report["failed"] += 1
+                report["results"].append(
+                    {"key": key, "session": session, "snapshot": None,
+                     "error": str(exc)}
+                )
+                log(f"analysis failed ({key}): {exc}")
+                report["done"] += 1
+                if progress is not None:
+                    progress(report["done"], report["total"], key, False)
+                continue
+            except Exception as exc:  # one broken session never stops the rest
+                report["failed"] += 1
+                report["error"] = report["error"] or f"{key}: {exc}"
+                report["results"].append(
+                    {"key": key, "session": session, "snapshot": None,
+                     "error": f"unexpected: {exc}"}
+                )
+                log(f"analysis failed ({key}): {exc}")
+                report["done"] += 1
+                if progress is not None:
+                    progress(report["done"], report["total"], key, False)
+                continue
+
+            cache_brief(conn, session, snapshot)
+            report["written"].append(key)
+            report["results"].append(
+                {"key": key, "session": session, "snapshot": snapshot,
+                 "error": None}
+            )
+            report["done"] += 1
+            if progress is not None:
+                progress(report["done"], report["total"], key, True)
+    return report
+
+
+class BriefWorker:
+    """Daemon thread that fills briefs while the TUI keeps drawing.
+
+    It owns its SQLite connection (SQLite connections are not shared between
+    threads) and takes the same ``BriefLock`` as ``pase analyze --pending``.
+    The main loop polls :meth:`snapshot`; a new item in ``written`` tells it to
+    refresh the live view. :meth:`stop` asks it to finish the current call and
+    exit; it is a daemon, so quitting never waits on a slow backend.
+    """
+
+    def __init__(self, cfg, analyzer=None, progress=None, log=None):
+        self.cfg = cfg
+        self.analyzer = analyzer
+        self.progress_cb = progress
+        self.log = log
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self.thread: threading.Thread | None = None
+        self.state = "idle"       # idle | running | done | error | locked
+        self.total = 0
+        self.done = 0
+        self.current = ""
+        self.error = ""
+        self.written: list[str] = []
+
+    # -- lifecycle -----------------------------------------------------
+    def start(self) -> "BriefWorker":
+        if self.thread is None:
+            self.thread = threading.Thread(
+                target=self._run, name="pase-brief", daemon=True
+            )
+            self.thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def wait(self, timeout: float | None = None) -> None:
+        if self.thread is not None:
+            self.thread.join(timeout)
+
+    def active(self) -> bool:
+        return self.thread is not None and self.thread.is_alive()
+
+    # -- shared progress ----------------------------------------------
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {
+                "state": self.state,
+                "total": self.total,
+                "done": self.done,
+                "current": self.current,
+                "error": self.error,
+                "written": len(self.written),
+            }
+
+    def short_status(self) -> str:
+        snap = self.snapshot()
+        if snap["state"] == "running":
+            suffix = f" · {snap['current']}" if snap["current"] else ""
+            return f"analyzing {snap['done']}/{snap['total']}{suffix}"
+        if snap["state"] == "locked":
+            return "analysis skipped (another analyzer is running)"
+        if snap["state"] == "error":
+            return f"analysis stopped: {snap['error']}"
+        return ""
+
+    def _set(self, **changes) -> None:
+        with self._lock:
+            for key, value in changes.items():
+                setattr(self, key, value)
+
+    def _progress(self, done: int, total: int, key: str,
+                  written: bool = False) -> None:
+        with self._lock:
+            self.done = done
+            self.total = total
+            self.current = key
+            if written:
+                self.written.append(key)
+        if self.progress_cb is not None:
+            try:
+                self.progress_cb(done, total, key, written)
+            except Exception:
+                pass
+
+    # -- the thread ----------------------------------------------------
+    def _run(self) -> None:
+        conn = None
+        try:
+            self._set(state="running")
+            try:
+                conn = db.open_db(self.cfg.db_path)
+            except Exception as exc:
+                self._set(state="error", error=f"cannot open state DB: {exc}")
+                return
+            try:
+                report = analyze_pending(
+                    conn,
+                    self.cfg,
+                    analyzer=self.analyzer,
+                    stop_event=self._stop,
+                    progress=self._progress,
+                    log=self.log,
+                )
+            except sync.LockHeld:
+                self._set(state="locked")
+                return
+            except Exception as exc:
+                self._set(state="error", error=str(exc))
+                return
+            self._set(
+                total=int(report.get("total") or 0),
+                done=int(report.get("done") or 0),
+                current="",
+            )
+            if report.get("backend_unavailable"):
+                self._set(state="error", error=report.get("error") or "backend unavailable")
+            else:
+                self._set(state="done")
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
 
 def cache_brief(conn, session, snapshot, now_ts: int | None = None) -> str:

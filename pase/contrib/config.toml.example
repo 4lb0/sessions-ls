@@ -65,3 +65,15 @@ only_checkpointed = true
 max_rows = 5
 # Hide items whose live sessions are all still working.
 hide_working = true
+
+[live]
+# The live tab fills missing/stale briefs in the background once the first
+# frame is drawn. It never creates work items and never blocks keys/drawing.
+# Set auto_analyze = false for a read-only TUI.
+auto_analyze = true
+# Also analyze a working session the first time (no brief yet). A stale brief
+# for a working session waits until that session stops.
+auto_analyze_working = true
+# The same one-shot pass is available from a script:
+#   pase analyze --pending
+# Both share <state.db>.brief.lock and skip silently when the other is running.

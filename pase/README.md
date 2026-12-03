@@ -90,7 +90,7 @@ pase merge <source> <target>
 pase split <id> <session>
 pase sync [--analyze] [--watch] [--interval N]
 pase analyze [--backend ollama|deepseek|opencode] [--model M] [--session REF]
-             [--all] [--save] [--json] [--timeout S]
+             [--pending] [--all] [--save] [--json] [--timeout S]
 pase tui                   # optional full-screen live/returns view (needs a TTY)
 ```
 
@@ -200,10 +200,10 @@ It opens on the **live** tab (the same sessions as `sl`), with a preview pane.
 back. The layout is:
 
 ```
-pase   live · 2 sessions · 1 working · 1 awaiting        updated 12:03:04
+pase   live · 2 sessions · 1 working · 1 awaiting · analyzing 1/2   updated 12:03:04
 ────────────────────────────────────────────────────────────────────
  1 ❯ ○ awaiting  claude   2m  login    Fix the login bug
- 2   ⠋ working   claude   3m  release  Write the release notes
+ 2   ⠋ working   opencode 3m  release  Write the release notes
 ────────────────────────────────────────────────────────────────────
   claude:abc  login  awaiting  2m  [checkpoint] [analyzed]
   why       Fix the login bug in src/auth.py
@@ -216,7 +216,7 @@ pase   live · 2 sessions · 1 working · 1 awaiting        updated 12:03:04
     you       Fix the login bug in src/auth.py  2m
     assistant Found the inverted check.        2m
 ────────────────────────────────────────────────────────────────────
-  ↑↓/jk move   ⏎ expand   r analyze   Tab returns   / filter   R refresh …
+  ↑↓/jk move   ⏎ jump   → detail   r analyze   Tab returns   / filter …
 ```
 
 Live glyphs follow `sl`: `⠋` working, `○` awaiting, `?` question, `!`
@@ -226,10 +226,31 @@ no checkpoint/legacy, `✓` done. Narrow terminals drop badge/age columns first
 and then the preview; rows never wrap and the last terminal column is never
 written. With `NO_COLOR` there is no ANSI colour and `>` marks the selection.
 
+Colours: a live row/preview title uses the agent's colour (`opencode` cyan,
+`claude` magenta), the project and age are dim, and the status keeps its status
+colour. On the returns tab the preview/detail title is the neutral title colour,
+section labels are dim, and the next action is green when it came from a user
+checkpoint (normal for a brief). Badges keep their own colours. `NO_COLOR` and
+non-TTY output are ANSI-free and keep the same widths.
+
+**Automatic analysis.** On start (after the first frame) the TUI launches a
+daemon worker that fills the live view's missing/stale briefs, using its own DB
+connection and the shared `<state.db>.brief.lock`. Drawing and key handling are
+never blocked; the header shows `analyzing N/M` and the list refreshes as briefs
+land. A working session with no brief is analyzed once; a stale working session
+waits until it stops. `[live] auto_analyze` (default true) and
+`[live] auto_analyze_working` (default true) control this, and
+`pase analyze --pending` runs the same selection in the foreground. Automatic
+analysis never creates a work item.
+
 The TUI is read-only with respect to work-item state: `done`, `dismiss` and
 `snooze` stay in the plain CLI. It can copy (the expansion on live, the
-continuation prompt on returns) and run a deterministic `sync` (never the
-LLM). `r` on live analyzes the selected session and caches its brief.
+continuation prompt on returns), run a deterministic `sync` (never the LLM),
+analyze the selected session (`r`), and jump to the tmux pane (`Enter`). The
+jump is deferred until after the alternate screen is restored, exactly like
+`sessions-ls`: `switch-client` + `select-window` + `select-pane` inside tmux,
+`attach-session` outside. A session with no pane leaves the TUI open with a
+status message.
 
 | Key | Action |
 | --- | --- |
@@ -238,7 +259,10 @@ LLM). `r` on live analyzes the selected session and caches its brief.
 | `g` / `G` | first / last row |
 | `1`-`9`, `0` | jump to the first ten visible rows |
 | `/` | filter: terms are ANDed and matched against key/kind/name/project/why/last/next/status; accents and case are ignored (`Enter` applies, `Esc` cancels, `⌫` erases, `Ctrl-U` clears) |
-| `Enter` | live: open the full expansion · returns: open the resume briefing (cached) |
+| `Enter` | live list/detail: jump to the tmux pane · returns list: open the resume briefing |
+| `→` / `l` | live/returns list: open the full detail |
+| `←` / `h` | detail/resume: back to the list · live list: no-op · returns list: switch to live |
+| `Esc` / `Backspace` | same as `←` in detail/resume (in the list, `Esc` quits) |
 | `r` | live: analyze the selected session and cache its brief · returns: full detail |
 | `c` | copy the live expansion, or the continuation prompt on returns (`pbcopy`/`wl-copy`/`xclip`/`xsel`) |
 | `a` | returns tab: toggle `--all` (legacy/analysis items included) |
@@ -248,11 +272,12 @@ LLM). `r` on live analyzes the selected session and caches its brief.
 | `q` / `Esc` | quit (from the list) |
 
 In detail and resume views, `↑`/`↓` scroll one line, `PgUp`/`PgDn` scroll a
-page, `g`/`G` jump to the top/bottom, `c` copies, `Esc`/`Backspace` returns to
-the list, and `q` still quits. On the returns tab, `r` switches between detail
-and resume; the live detail is the session expansion. Long document lines wrap
-at the terminal width. The preview and detail/resume documents render once and
-are cached until `R`, so moving around never shells out to git.
+page, `g`/`G` jump to the top/bottom, `c` copies, `Enter` jumps to a pane,
+`←`/`h`/`Esc`/`Backspace` returns to the list, `→` is a no-op, and `q` still
+quits. On the returns tab, `r` switches between detail and resume; the live
+detail is the session expansion. Long document lines wrap at the terminal
+width. The preview and detail/resume documents render once and are cached until
+`R`, so moving around never shells out to git.
 
 The screen enters the alternate buffer, hides the cursor and restores both on
 every exit path (normal quit, `Ctrl-C`, exception, `SIGINT`/`SIGTERM`). Rows
@@ -394,6 +419,7 @@ the explicit counterpart for sessions that are *open right now*:
 
 ```bash
 pase analyze                          # awaiting/question/approval/unknown
+pase analyze --pending                # exactly the live view's missing/stale briefs
 pase analyze --all                    # also sessions still working
 pase analyze --session claude:abc123  # exactly one tracked session
 pase analyze --json                   # machine-readable report
@@ -408,6 +434,15 @@ detached tracked session by key, bare id or unique prefix. Sessions without a
 `session_id` are skipped with a warning. If nothing is selected the command
 prints `No open sessions to analyze.` and never calls the model. Use
 `--no-sync` to work only from what is already stored.
+
+`--pending` is the automatic path made explicit: it analyzes only the live
+sessions the view still needs — no `session_briefs` row, or a brief whose
+`upto_event_id` is older than the latest stored event — sequentially, with no
+work items, under the same `<state.db>.brief.lock` as the TUI worker. A
+`working` session with no brief is included once (`[live] auto_analyze_working`,
+default true); a stale `working` brief waits until the session stops. If the
+lock is held the command exits 0 without doing anything. This is the command to
+use from a detached worker or a timer.
 
 For each selected session it builds a bounded digest from the stored events,
 read-only git state, and the previous snapshot when the session is attached to
@@ -431,8 +466,12 @@ Legacy analysis items written by older builds remain readable in
 `pase returns --all` with an `[analysis]` badge, but nothing new creates them.
 Failures are isolated per session (one broken session does not stop the rest);
 the exit code is 1 only when every selected session failed or the backend is
-unavailable. Calls are sequential, one session at a time. `pase analyze` never
-runs automatically from `pase` or `pase tui` (the TUI's `r` is explicit).
+unavailable. Calls are sequential, one session at a time.
+
+The TUI starts the same worker automatically after its first frame (see above)
+and refreshes as briefs land; the locked-down equivalent for scripts is
+`pase analyze --pending`. The plain `pase` command does not block on analysis
+and only points at the hint when live sessions are still `[unanalyzed]`.
 
 ## LLM backends
 
@@ -556,8 +595,21 @@ Environment overrides (win over the file): `PASE_LLM_BACKEND`,
 `PASE_DB`, `PASE_CONFIG`, `PASE_SESSIONS_LS`,
 `PASE_CLAUDE_DIR`, `PASE_OPENCODE_DB`, `PASE_WATCH_INTERVAL`,
 `PASE_HIDE_WORKING`, `PASE_ONLY_CHECKPOINTED`, `PASE_MAX_ROWS`,
-`PASE_SYNC_AUTO_ITEMS`, `PASE_SYNC_AUTO_ANALYZE`, `PASE_SYNC_ANALYZE`.
+`PASE_SYNC_AUTO_ITEMS`, `PASE_SYNC_AUTO_ANALYZE`, `PASE_SYNC_ANALYZE`,
+`PASE_LIVE_AUTO_ANALYZE`, `PASE_LIVE_AUTO_ANALYZE_WORKING`.
 `NO_COLOR` is respected (output is plain text).
+
+The live tab's automatic analysis is configured in its own table:
+
+```toml
+[live]
+auto_analyze = true          # fill missing/stale briefs while the TUI is open
+auto_analyze_working = true  # a working session with no brief is analyzed once
+```
+
+Set `auto_analyze = false` for an entirely read-only TUI, or
+`auto_analyze_working = false` to wait until a working session stops before
+giving it its first brief.
 
 ## Scheduling (shipped, not installed)
 

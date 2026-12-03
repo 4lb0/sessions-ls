@@ -18,6 +18,7 @@ import re
 import select
 import shutil
 import signal
+import subprocess
 import sys
 import termios
 import time
@@ -74,6 +75,18 @@ BADGE_COLORS = {
     "[analyzed]": "\x1b[36m",
     "[unanalyzed]": "\x1b[33m",
 }
+
+# Title colours: agent-specific so opencode and claude are distinguishable at
+# a glance. Checkpoint/detail titles fall back to the neutral title colour.
+TITLE_COLOR = "\x1b[1;36m"
+KIND_COLORS = {
+    "opencode": "\x1b[1;36m",   # bold cyan
+    "claude": "\x1b[1;35m",     # bold magenta
+}
+
+
+def _kind_color(kind) -> str:
+    return KIND_COLORS.get(str(kind or "").lower(), TITLE_COLOR)
 
 # sessions-ls status glyphs (the spinner is static here: the TUI redraws on
 # input/refresh, not on a one-second animation tick).
@@ -295,6 +308,55 @@ def _paint(text: str, code: str, color: bool) -> str:
     return f"{code}{text}{RESET}" if color else text
 
 
+def _take_cells(text: str, width: int) -> tuple[str, int]:
+    """Prefix of *text* no wider than *width* cells (no ellipsis)."""
+    out: list[str] = []
+    used = 0
+    for ch in text:
+        w = char_width(ch)
+        if used + w > width:
+            break
+        out.append(ch)
+        used += w
+    return "".join(out), used
+
+
+def paint_segments(segments, budget: int, color: bool) -> str:
+    """Render ``[(text, ansi_code), …]`` to at most *budget* visible cells.
+
+    Width is computed on the visible text only, so composing coloured pieces
+    can never overflow the terminal. Without colour the plain concatenation is
+    returned (truncated with ``…`` when needed).
+    """
+    plain = "".join(text for text, _ in segments)
+    if not color:
+        return truncate(plain, budget)
+    if cell_width(plain) <= budget:
+        return "".join(
+            _paint(text, code, True) if code else text
+            for text, code in segments if text
+        )
+    room = max(0, budget - 1)
+    out: list[str] = []
+    used = 0
+    for text, code in segments:
+        if used >= room:
+            break
+        piece, taken = _take_cells(text, room - used)
+        if piece:
+            out.append(_paint(piece, code, True) if code else piece)
+        used += taken
+    return "".join(out) + "…"
+
+
+def fit_line(line: str, budget: int) -> str:
+    """Truncate only when the *visible* text is too wide (keeps ANSI intact)."""
+    visible = strip_ansi(line)
+    if cell_width(visible) <= budget:
+        return line
+    return truncate(visible, budget)
+
+
 # ---------------------------------------------------------------------------
 # one line per item
 # ---------------------------------------------------------------------------
@@ -361,6 +423,11 @@ def render_row(view: dict, width: int, selected: bool = False,
     return line
 
 
+def _next_from_checkpoint(view: dict) -> bool:
+    """Whether the shown next action is a deliberate user checkpoint."""
+    return str(_value(view, "source", "") or "") == "user"
+
+
 def render_preview(view: dict | None, width: int, color: bool = False,
                    max_lines: int = 10) -> list[str]:
     """The panel under the list: why, verified state, next action, resume."""
@@ -373,10 +440,14 @@ def render_preview(view: dict | None, width: int, color: bool = False,
     badges = view_badges(view)
     lines: list[str] = []
 
-    title = f"  {item_id}  {project}"
-    if badges:
-        title += "  " + " ".join(badges)
-    lines.append(_paint(truncate(title, budget), BOLD, color))
+    title_segments = [
+        ("  ", None),
+        (f"{item_id}  {project}", TITLE_COLOR),
+    ]
+    for badge in badges:
+        title_segments.append(("  ", None))
+        title_segments.append((badge, BADGE_COLORS.get(badge, DIM)))
+    lines.append(paint_segments(title_segments, budget, color))
 
     def field(label: str, value: str) -> None:
         text = one_line(value)
@@ -406,9 +477,10 @@ def render_preview(view: dict | None, width: int, color: bool = False,
     field("git", git_line)
     field("remain", one_line(str(_value(view, "remaining", "") or "")) or "(unknown)")
     next_action = one_line(str(_value(view, "next_action", "") or ""))
-    prefix = _paint("  next   ", (BOLD if color else DIM), color)
-    lines.append(prefix + truncate(next_action or "(no next action)",
-                                   max(1, budget - 9)))
+    next_line = truncate(next_action or "(no next action)", max(1, budget - 9))
+    if color and _next_from_checkpoint(view):
+        next_line = _paint(next_line, STATUS_COLORS["working"], True)
+    lines.append(_paint("  next   ", DIM, color) + next_line)
 
     sessions = _value(view, "sessions", []) or []
     if sessions:
@@ -469,10 +541,14 @@ def render_live_row(view: dict, width: int, selected: bool = False,
     if budget >= 66:
         project_w = min(16, max(6, budget // 7))
     room = budget - cell_width(prefix_plain) - cell_width(tail_plain)
-    body = ""
-    if project_w:
-        body += pad(truncate(project, project_w), project_w) + "  "
-    body += truncate(title or "(untitled)", max(0, room - cell_width(body)))
+    project_text = (
+        pad(truncate(project, project_w), project_w) if project_w else ""
+    )
+    room_for_title = max(
+        0, room - (cell_width(project_text) + 2 if project_w else 0)
+    )
+    title_text = truncate(title or "(untitled)", room_for_title)
+    body = (project_text + "  " if project_w else "") + title_text
     line = prefix_plain + body + tail_plain
     line = truncate(line, budget).rstrip()
 
@@ -491,16 +567,20 @@ def render_live_row(view: dict, width: int, selected: bool = False,
         if show_kind:
             coloured_prefix += pad(truncate(kind, 8), 8) + " "
         if show_age and age:
-            coloured_prefix += f"{age:>4}  "
+            coloured_prefix += _paint(f"{age:>4}", DIM, True) + "  "
         coloured_tail = ""
         if show_badges and badges:
             coloured_tail = "  " + "  ".join(
                 _paint(badge, BADGE_COLORS.get(badge, DIM), True)
                 for badge in badges
             )
+        coloured_body = ""
+        if project_w:
+            coloured_body += _paint(project_text, DIM, True) + "  "
+        coloured_body += _paint(title_text, _kind_color(kind), True)
         # Widths were computed on the plain prefix/body/tail; truncating the
         # coloured string would count escape bytes as visible cells.
-        coloured = coloured_prefix + body + coloured_tail
+        coloured = coloured_prefix + coloured_body + coloured_tail
         plain = strip_ansi(coloured)
         if cell_width(plain) > budget:
             return truncate(plain, budget)
@@ -515,16 +595,27 @@ def render_live_preview(view: dict | None, width: int, color: bool = False,
     if view is None:
         return []
     key = str(_value(view, "key", "") or "")
+    kind = str(_value(view, "kind", "") or "")
     project = one_line(str(_value(view, "project", "") or "")) or "-"
     status = str(_value(view, "status", "") or "unknown")
     age = str(_value(view, "age", "") or "")
     badges = [str(b) for b in (_value(view, "badges", []) or [])]
     lines: list[str] = []
 
-    title = f"  {key}  {project}  {status}  {age}"
-    if badges:
-        title += "  " + " ".join(badges)
-    lines.append(_paint(truncate(title, budget), BOLD, color))
+    title_segments = [
+        ("  ", None),
+        (key, _kind_color(kind)),
+        ("  ", None),
+        (project, DIM),
+        ("  ", None),
+        (status, STATUS_COLORS.get(status, DIM)),
+    ]
+    if age:
+        title_segments.extend([("  ", None), (age, DIM)])
+    for badge in badges:
+        title_segments.append(("  ", None))
+        title_segments.append((badge, BADGE_COLORS.get(badge, DIM)))
+    lines.append(paint_segments(title_segments, budget, color))
 
     def field(label: str, value: str) -> None:
         text = one_line(value)
@@ -564,6 +655,52 @@ def render_live_preview(view: dict | None, width: int, color: bool = False,
                 _paint(prefix, DIM, color) + truncate(text, room) + suffix
             )
     return lines[:max_lines]
+
+
+# ---------------------------------------------------------------------------
+# returns detail/resume colours (applied by the TUI, not the CLI renderer)
+# ---------------------------------------------------------------------------
+
+RETURN_SECTION_LABELS = {
+    "Why", "Why & Goal", "Status", "Verified state", "Done", "Decisions",
+    "Remaining", "Next action", "Sessions", "Git", "Notes", "Checkpoint",
+    "Brief", "Last events", "Session", "Continuation prompt",
+}
+
+
+def colour_return_document(
+    lines: list[str], color: bool = True, next_is_checkpoint: bool = False
+) -> list[str]:
+    """Colour the returns detail/resume document lines for the TUI.
+
+    The first non-empty line (the title) uses ``TITLE_COLOR``; section labels
+    are dim; the value under ``Next action`` is green when it came from a user
+    checkpoint and normal otherwise. The plain CLI output is untouched.
+    """
+    if not color:
+        return list(lines)
+    out: list[str] = []
+    seen_title = False
+    next_value = False
+    for line in lines:
+        stripped = line.strip()
+        if not seen_title and stripped:
+            out.append(_paint(line, TITLE_COLOR, True))
+            seen_title = True
+            continue
+        if line == stripped and stripped in RETURN_SECTION_LABELS:
+            out.append(_paint(line, DIM, True))
+            next_value = stripped == "Next action"
+            continue
+        if next_value and line.startswith("  ") and stripped:
+            if next_is_checkpoint:
+                out.append(_paint(line, STATUS_COLORS["working"], True))
+            else:
+                out.append(line)
+            next_value = False
+            continue
+        out.append(line)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -989,33 +1126,114 @@ class Terminal:
 
 
 # ---------------------------------------------------------------------------
+# tmux jump (same navigation as sessions-ls; deferred until after leave())
+# ---------------------------------------------------------------------------
+
+def tmux_parts(target: str) -> tuple[str, str]:
+    """Split ``session:window.index`` into ``(session, window)``.
+
+    tmux forbids ``:`` and ``.`` in session names, so the split is safe. A
+    missing/odd target yields empty strings and the caller skips that step.
+    """
+    target = (target or "").strip()
+    if not target:
+        return "", ""
+    if ":" in target:
+        session, rest = target.rsplit(":", 1)
+    else:
+        session, rest = target, ""
+    window = rest.split(".", 1)[0]
+    return session, window
+
+
+def view_pane(view: dict) -> str:
+    """The tmux pane id for a live row/session, flat or nested from sl JSON."""
+    pane = str(_value(view, "tmux_pane", "") or "").strip()
+    if pane:
+        return pane
+    tmux = _value(view, "tmux", {}) or {}
+    return str(_value(tmux, "pane", "") or "").strip()
+
+
+def jump_commands(view: dict, env: dict | None = None) -> list[list[str]]:
+    """The tmux command list ``sessions-ls`` uses for this session.
+
+    Inside tmux: ``switch-client`` + ``select-window`` + ``select-pane``.
+    Outside tmux: ``attach-session``. Returns ``[]`` when there is no pane.
+    """
+    pane = view_pane(view)
+    target = str(_value(view, "tmux_target", "") or "").strip()
+    if not target:
+        tmux = _value(view, "tmux", {}) or {}
+        target = str(_value(tmux, "target", "") or "").strip()
+    if not pane:
+        return []
+    session, window = tmux_parts(target)
+    environ = os.environ if env is None else env
+    if environ.get("TMUX"):
+        commands = [["tmux", "switch-client", "-t", pane]]
+        if session and window:
+            commands.append(
+                ["tmux", "select-window", "-t", f"{session}:{window}"]
+            )
+        commands.append(["tmux", "select-pane", "-t", pane])
+        return commands
+    if not session:
+        return []
+    return [["tmux", "attach-session", "-t", session]]
+
+
+def perform_jump(view: dict, run=None) -> bool:
+    """Run the tmux jump for *view*. Only call after leaving the alt screen."""
+    commands = jump_commands(view)
+    if not commands:
+        return False
+    run = run or subprocess.run
+    try:
+        for command in commands:
+            run(command)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"pase: tmux jump failed: {exc}", file=sys.stderr)
+        return False
+    return True
+
+
+# ---------------------------------------------------------------------------
 # application
 # ---------------------------------------------------------------------------
 
 LIVE_HINTS = (
-    "  ↑↓/jk move   ⏎ expand   r analyze   Tab returns   c copy   / filter   "
-    "R refresh   ? help   q quit",
-    "  ↑↓/jk  ⏎ expand  r analyze  Tab returns  c copy  / filter  R  ?  q",
-    "  ↑↓  ⏎ expand  r  Tab  /  R  ?  q",
-    "  ↑↓  ⏎  r  /  q",
+    "  ↑↓/jk move   ⏎ jump   → detail   r analyze   Tab returns   c copy   "
+    "/ filter   R refresh   ? help   q quit",
+    "  ↑↓/jk  ⏎ jump  → detail  r  Tab returns  c  /  R  ?  q",
+    "  ↑↓  ⏎ jump  →  r  Tab  /  R  ?  q",
+    "  ↑↓  ⏎  →  r  /  q",
 )
 LIST_HINTS = (
-    "  ↑↓/jk move   ⏎ resume   r detail   c copy   / filter   1-0 pick   "
+    "  ↑↓/jk move   ⏎ resume   → detail   c copy   / filter   1-0 pick   "
     "a all   Tab live   S sync   R refresh   ? help   q quit",
-    "  ↑↓/jk  ⏎ resume  r detail  c copy  / filter  1-0  a all  Tab live  S  R  ?  q",
-    "  ↑↓  ⏎ resume  r  c  /  a  Tab live  S  R  ?  q",
-    "  ↑↓  ⏎  r  c  /  q",
+    "  ↑↓/jk  ⏎ resume  → detail  c  /  1-0  a all  Tab live  S  R  ?  q",
+    "  ↑↓  ⏎ resume  →  c  /  a  Tab live  S  R  ?  q",
+    "  ↑↓  ⏎  →  c  /  q",
 )
 DETAIL_HINTS = (
-    "  ↑↓ scroll   PgUp/PgDn   g/G   r resume   c copy   R refresh   esc back   q quit",
-    "  ↑↓ scroll  PgUp/PgDn  g/G  r resume  c copy  esc back  q quit",
-    "  ↑↓  PgUp/PgDn  g/G  r  c  esc  q",
-    "  ↑↓  g/G  c  esc  q",
+    "  ↑↓ scroll   PgUp/PgDn   g/G   ⏎ jump   r resume   c copy   R refresh   "
+    "←/esc back   q quit",
+    "  ↑↓ scroll  PgUp/PgDn  g/G  ⏎ jump  r resume  c  R  ←/esc  q",
+    "  ↑↓  PgUp/PgDn  g/G  ⏎  r  c  ←  q",
+    "  ↑↓  g/G  c  ←  q",
+)
+LIVE_DETAIL_HINTS = (
+    "  ↑↓ scroll   PgUp/PgDn   g/G   ⏎ jump   c copy   R refresh   "
+    "←/esc back   q quit",
+    "  ↑↓ scroll  PgUp/PgDn  g/G  ⏎ jump  c  R  ←/esc  q",
+    "  ↑↓  PgUp/PgDn  g/G  ⏎  c  ←  q",
+    "  ↑↓  g/G  c  ←  q",
 )
 RESUME_HINTS = (
-    "  ↑↓ scroll   PgUp/PgDn   g/G   c copy   r detail   esc back   q quit",
-    "  ↑↓  PgUp/PgDn  g/G  c  r  esc  q",
-    "  ↑↓  g/G  c  esc  q",
+    "  ↑↓ scroll   PgUp/PgDn   g/G   ⏎ jump   c copy   r detail   ←/esc back   q quit",
+    "  ↑↓  PgUp/PgDn  g/G  ⏎ jump  c  r  ←/esc  q",
+    "  ↑↓  g/G  c  ←  q",
 )
 HELP_HINTS = ("  esc/⏎ close   q quit",)
 
@@ -1027,7 +1245,12 @@ HELP_LINES = (
     "  g / G          first / last item",
     "  1-9, 0         jump to the first ten visible rows",
     "  /              filter (terms are ANDed, accents ignored)",
-    "  Enter          live: full expansion · returns: resume briefing",
+    "  Enter          live/detail: jump to the tmux pane (like sl)",
+    "                 returns list: resume briefing",
+    "  → / l          live/returns list: open the full detail",
+    "  ← / h          detail/resume: back to the list",
+    "                 live list: no-op · returns list: switch to live",
+    "  Esc / ⌫        same as ← in detail/resume (Esc quits in the list)",
     "  r              live: analyze the selected session · returns: detail",
     "  c              copy the continuation prompt (or the live expansion)",
     "  a              returns tab: toggle --all (legacy/analysis items)",
@@ -1038,13 +1261,15 @@ HELP_LINES = (
     "",
     "Live glyphs (sl): ⠋ working   ○ awaiting   ? question   ! approval",
     "Returns glyphs: ● next action   ! blocked   ○ stale   ? legacy   ✓ done",
+    "Open sessions without a brief are analyzed in the background at start.",
     "Read-only: done / dismiss / snooze stay in the plain CLI.",
 )
 
 
 class PaseTui:
     def __init__(self, conn, cfg, state: TuiState | None = None,
-                 tick: float = 0.25) -> None:
+                 tick: float = 0.25, analyzer=None, jump_fn=None,
+                 auto_analyze: bool | None = None) -> None:
         self.conn = conn
         self.cfg = cfg
         # `state` stays the checkpoint return view for compatibility; the live
@@ -1057,6 +1282,13 @@ class PaseTui:
         self.running = True
         self.resized = False
         self.tick = tick
+        self.analyzer = analyzer
+        self.jump_fn = jump_fn or perform_jump
+        self.auto_analyze = auto_analyze
+        self.worker: live.BriefWorker | None = None
+        self.pending_jump: dict | None = None
+        self._worker_snapshot: dict | None = None
+        self._worker_written = 0
         self._handlers: dict[int, object] = {}
 
     def active_state(self) -> TuiState:
@@ -1068,6 +1300,118 @@ class PaseTui:
         self.live.message = text
         self.state.message = text
 
+    # -- background analysis ------------------------------------------
+    def start_auto_analysis(self):
+        """Start the pending-brief worker once the first frame is drawn."""
+        enabled = (self.auto_analyze
+                   if self.auto_analyze is not None
+                   else bool(getattr(self.cfg, "live_auto_analyze", True)))
+        if not enabled or getattr(self.cfg, "no_llm", False):
+            return None
+        if self.worker is not None or self.conn is None:
+            return None
+        try:
+            if not live.pending_sessions(self.conn, self.cfg):
+                return None
+        except Exception:
+            # A broken query must never stop the TUI from opening.
+            return None
+        worker = live.BriefWorker(
+            self.cfg, analyzer=self.analyzer, progress=self._on_analysis_progress
+        )
+        self.worker = worker
+        self._worker_snapshot = worker.snapshot()
+        self._worker_written = 0
+        worker.start()
+        return worker
+
+    def _on_analysis_progress(self, done: int, total: int, key: str,
+                              written: bool = False) -> None:
+        # Called from the worker thread: do not touch the terminal here.
+        pass
+
+    def _poll_worker(self) -> bool:
+        """Refresh/draw when the worker advances. Runs on the main thread."""
+        worker = self.worker
+        if worker is None:
+            return False
+        snap = worker.snapshot()
+        changed = snap != self._worker_snapshot
+        self._worker_snapshot = snap
+        refreshed = False
+
+        if snap["written"] > self._worker_written:
+            self._worker_written = snap["written"]
+            # A brief landed: rebuild the live rows (badges/next change).
+            self.live.clear_cache()
+            self.live.refresh(self.conn, self.cfg)
+            refreshed = True
+            changed = True
+
+        if snap["state"] in ("done", "error", "locked"):
+            if snap["state"] == "done":
+                self._set_message(
+                    f"analyzed {snap['done']}/{snap['total']} session"
+                    f"{'' if snap['total'] == 1 else 's'}"
+                )
+            elif snap["state"] == "locked":
+                self._set_message(
+                    "analysis skipped: another analyzer is running"
+                )
+            else:
+                self._set_message(f"analysis stopped: {snap['error']}")
+            self.worker = None
+            if not refreshed:
+                self._live_refresh_after_worker()
+            changed = True
+        return changed
+
+    def _live_refresh_after_worker(self) -> None:
+        try:
+            self.live.clear_cache()
+            self.live.refresh(self.conn, self.cfg)
+        except Exception:
+            pass
+
+    def _stop_worker(self) -> None:
+        if self.worker is not None:
+            self.worker.stop()
+
+    def analysis_note(self) -> str:
+        if self.worker is None:
+            return ""
+        return self.worker.short_status()
+
+    # -- tmux jump -----------------------------------------------------
+    def _jump_view(self) -> dict | None:
+        """The row/view holding the pane to jump to, if any."""
+        view = self.active_state().selected_view()
+        if view is None:
+            return None
+        if self.tab == "live":
+            return view
+        sessions = _value(view, "sessions", []) or []
+        for session in sessions:
+            if _value(session, "detached", False):
+                continue
+            if view_pane(session):
+                return session
+        return sessions[0] if sessions else None
+
+    def jump_selected(self) -> bool:
+        view = self._jump_view()
+        selected = self.active_state().selected_view()
+        candidate_key = (
+            _value(view, "key", "") if view is not None else ""
+        )
+        key = str(candidate_key or _view_id(selected) or "session")
+        if view is None or not view_pane(view):
+            self._set_message(f"no tmux pane for {key} (detached?)")
+            return False
+        self.pending_jump = dict(view)
+        self.running = False
+        return True
+
     # -- lifecycle -----------------------------------------------------
     def run(self) -> int:
         self.terminal.enter()
@@ -1075,11 +1419,15 @@ class PaseTui:
             self._install_signals()
             self.refresh_all(clear_cache=True, announce=False)
             self.draw()
+            self.start_auto_analysis()
             while self.running:
                 keys = read_keys(self.terminal.infd, self.tick)
                 if not keys:
+                    changed = self._poll_worker()
                     if self.resized:
                         self.resized = False
+                        changed = True
+                    if changed:
                         self.draw()
                     continue
                 for key in keys:
@@ -1090,7 +1438,12 @@ class PaseTui:
                     self.draw()
         finally:
             self._restore_signals()
+            self._stop_worker()
             self.terminal.leave()
+        target = self.pending_jump
+        self.pending_jump = None
+        if target is not None:
+            self.jump_fn(target)
         return 0
 
     def _install_signals(self) -> None:
@@ -1181,9 +1534,15 @@ class PaseTui:
             state.move(10)
         elif len(key) == 1 and key.isdigit():
             state.jump(9 if key == "0" else int(key) - 1)
+        elif key in ("right", "l"):
+            state.open_detail(self.conn, self.cfg)
+        elif key in ("left", "h"):
+            if self.tab == "returns":
+                self.toggle_tab()
+            # On the live tab there is nothing to the left: no-op.
         elif key == "enter":
             if self.tab == "live":
-                state.open_detail(self.conn, self.cfg)
+                self.jump_selected()
             else:
                 state.open_resume(self.conn, self.cfg)
         elif key == "r":
@@ -1228,8 +1587,12 @@ class PaseTui:
         state = self.active_state()
         if key in ("q", "quit"):
             self.running = False
-        elif key in ("esc", "backspace"):
+        elif key in ("esc", "backspace", "left", "h"):
             state.back_to_list()
+        elif key == "enter":
+            self.jump_selected()
+        elif key == "right":
+            pass  # already at the deepest view
         elif key in ("up", "k"):
             self.scroll_by(-1)
         elif key in ("down", "j"):
@@ -1245,7 +1608,10 @@ class PaseTui:
         elif key == "c":
             state.copy_selected()
         elif key == "R":
-            self.refresh(clear_cache=True)
+            if self.tab == "live":
+                self.refresh_all(clear_cache=True)
+            else:
+                self.refresh(clear_cache=True)
         elif pause_key is not None and key == pause_key:
             if alternate == "detail":
                 state.open_detail(self.conn, self.cfg)
@@ -1347,9 +1713,17 @@ class PaseTui:
         return max(1, self.body_height() - 1)
 
     def document_lines(self) -> list[str]:
-        text = self.active_state().current_document(self.conn, self.cfg)
+        state = self.active_state()
+        text = state.current_document(self.conn, self.cfg)
         width, _ = terminal_size()
-        return wrap_text(text, max(1, width - 1))
+        lines = wrap_text(text, max(1, width - 1))
+        if (self.color and self.tab == "returns"
+                and state.mode in ("detail", "resume")):
+            view = state.selected_view() or {}
+            lines = colour_return_document(
+                lines, True, _next_from_checkpoint(view)
+            )
+        return lines
 
     def max_scroll(self) -> int:
         return max(0, len(self.document_lines()) - self.body_height())
@@ -1443,6 +1817,9 @@ class PaseTui:
                 bits.append("all")
             if state.query:
                 bits.append(f"/{state.query}")
+        note = self.analysis_note()
+        if note:
+            bits.append(note)
         summary = "  ·  ".join(bits)
         clock = f"updated {time.strftime('%H:%M:%S')}"
         title = self._paint("pase", BOLD)
@@ -1471,7 +1848,7 @@ class PaseTui:
                 return label + hint
             return truncate(label, budget)
         if state.mode == "detail":
-            hints = DETAIL_HINTS
+            hints = LIVE_DETAIL_HINTS if self.tab == "live" else DETAIL_HINTS
         elif state.mode == "resume":
             hints = RESUME_HINTS
         elif state.mode == "help":
@@ -1556,7 +1933,7 @@ class PaseTui:
         preview_lines = state.preview(
             view, budget, self.color, max_lines=max(0, preview_h)
         )
-        lines.extend(truncate(line, budget) for line in preview_lines)
+        lines.extend(fit_line(line, budget) for line in preview_lines)
         lines += [""] * max(0, preview_h - len(preview_lines))
         return lines
 
@@ -1566,7 +1943,7 @@ class PaseTui:
         max_scroll = max(0, len(lines) - body_h)
         state.scroll = max(0, min(state.scroll, max_scroll))
         window = lines[state.scroll:state.scroll + body_h]
-        return [truncate(line, budget) for line in window]
+        return [fit_line(line, budget) for line in window]
 
     def _too_small(self, width: int, height: int) -> list[str]:
         budget = max(1, width - 1)

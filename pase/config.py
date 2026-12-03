@@ -106,6 +106,11 @@ class Config:
     sync_auto_items: bool = False
     sync_auto_analyze: bool = False
     sync_analyze_on_invocation: bool = False
+    # Live-tab background analysis: fill missing/stale session briefs while the
+    # TUI is open. ``auto_analyze_working`` also includes a working session that
+    # has never been analyzed (once; a stale working brief waits until it stops).
+    live_auto_analyze: bool = True
+    live_auto_analyze_working: bool = True
     color: bool = True
 
     planner_prompt: str = ""
@@ -200,6 +205,7 @@ def load_config(path: str | Path | None = None) -> Config:
         digest = data.get("digest") or {}
         inbox = data.get("inbox") or {}
         ui = data.get("ui") or {}
+        live_cfg = data.get("live") or {}
 
         # Backend selection. An environment override means the file's model /
         # base_url / key belong to the old backend, so the new backend's
@@ -278,6 +284,14 @@ def load_config(path: str | Path | None = None) -> Config:
                 inbox.get("only_checkpointed", Config.only_checkpointed)
             ),
             max_rows=int(inbox.get("max_rows", Config.max_rows)),
+            live_auto_analyze=bool(
+                live_cfg.get("auto_analyze", Config.live_auto_analyze)
+            ),
+            live_auto_analyze_working=bool(
+                live_cfg.get(
+                    "auto_analyze_working", Config.live_auto_analyze_working
+                )
+            ),
         )
     except (AttributeError, TypeError, ValueError) as exc:
         raise ConfigError(f"{path}: invalid configuration ({exc})") from None
@@ -329,6 +343,10 @@ def load_config(path: str | Path | None = None) -> Config:
         cfg.sync_auto_analyze = _env_bool("PASE_SYNC_AUTO_ANALYZE")  # type: ignore[assignment]
     if _env_bool("PASE_SYNC_ANALYZE") is not None:
         cfg.sync_analyze_on_invocation = _env_bool("PASE_SYNC_ANALYZE")  # type: ignore[assignment]
+    if _env_bool("PASE_LIVE_AUTO_ANALYZE") is not None:
+        cfg.live_auto_analyze = _env_bool("PASE_LIVE_AUTO_ANALYZE")  # type: ignore[assignment]
+    if _env_bool("PASE_LIVE_AUTO_ANALYZE_WORKING") is not None:
+        cfg.live_auto_analyze_working = _env_bool("PASE_LIVE_AUTO_ANALYZE_WORKING")  # type: ignore[assignment]
     if os.environ.get("NO_COLOR") is not None or _env_bool("PASE_COLOR") is False:
         cfg.color = False
 

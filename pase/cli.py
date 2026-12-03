@@ -140,6 +140,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="override the model for this run")
     p.add_argument("--session", default=None,
                    help="analyze one tracked session (kind:id or id)")
+    p.add_argument("--pending", action="store_true",
+                   help="analyze exactly the sessions the live view needs "
+                        "(missing or stale briefs), under the shared lock")
     p.add_argument("--all", action="store_true",
                    help="include live sessions still working")
     p.add_argument("--save", action="store_true",
@@ -154,7 +157,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="interactive full-screen live/returns view (requires a TTY)",
         description="Interactive full-screen view. Opens on the live expanded "
                     "list (like `sl`, with a preview pane); Tab/v switches to "
-                    "the checkpoint return list. Requires a terminal on stdin "
+                    "the checkpoint return list. Enter jumps to the tmux pane, "
+                    "→ opens the detail and ← goes back. Missing briefs are "
+                    "analyzed in the background. Requires a terminal on stdin "
                     "and stdout; the plain views stay scriptable.",
     )
     return parser
@@ -619,6 +624,8 @@ def _split(conn, cfg, item_id: str, session_ref: str) -> int:
 
 def _analyze(conn, cfg, args) -> int:
     """Explicit analysis of currently open sessions; one LLM call at a time."""
+    if getattr(args, "pending", False):
+        return _analyze_pending(conn, cfg, args)
     try:
         selected, skipped = live.select_sessions(
             conn, getattr(args, "session", None), bool(args.all)
@@ -691,6 +698,63 @@ def _analyze(conn, cfg, args) -> int:
             "sessions": payloads,
         }, indent=2, ensure_ascii=False))
     return 1 if failures == len(selected) else 0
+
+
+def _analyze_pending(conn, cfg, args) -> int:
+    """`pase analyze --pending`: one pass over the live view's missing briefs.
+
+    Same selection, lock and path as the TUI worker. No work items, no
+    snapshots. A lock held by another analyzer is skipped without an error.
+    """
+    try:
+        report = live.analyze_pending(conn, cfg)
+    except sync.LockHeld:
+        # Another analyzer (the TUI worker) owns the lock: do nothing.
+        return 0
+
+    results = report.get("results") or []
+    payloads: list[dict] = []
+    failures = 0
+    for result in results:
+        session = result["session"]
+        error = result.get("error")
+        if error is not None:
+            failures += 1
+            payload = live.report_payload(session, error=error)
+            payloads.append(payload)
+            if not args.json:
+                print(live.render_result(payload))
+            _warn(f"{session['key']}: {error}")
+            continue
+        payload = live.report_payload(
+            session, result["snapshot"], cached=True
+        )
+        payloads.append(payload)
+        if not args.json:
+            print(live.render_result(payload))
+
+    if report.get("error") and not payloads:
+        _warn(str(report["error"]))
+        return 1
+    if report.get("backend_unavailable"):
+        _warn(str(report.get("error") or "backend unavailable"))
+
+    if args.json:
+        print(json.dumps({
+            "backend": cfg.llm_backend,
+            "model": cfg.llm_model,
+            "pending": report.get("total", 0),
+            "count": len(report.get("written") or []),
+            "failed": failures,
+            "stopped": bool(report.get("backend_unavailable")),
+            "sessions": payloads,
+        }, indent=2, ensure_ascii=False))
+    elif not payloads:
+        print("No pending sessions to analyze.")
+
+    if report.get("backend_unavailable"):
+        return 1
+    return 1 if failures == len(results) and results else 0
 
 
 def _sync(cfg, watch: bool, interval: int | None,

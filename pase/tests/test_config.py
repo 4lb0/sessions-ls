@@ -27,6 +27,25 @@ class ConfigTest(PaseTest):
         self.assertEqual(cfg.max_rows, 5)
         self.assertFalse(cfg.sync_auto_items)
         self.assertFalse(cfg.sync_auto_analyze)
+        self.assertTrue(cfg.live_auto_analyze)
+        self.assertTrue(cfg.live_auto_analyze_working)
+
+    def test_live_auto_analyze_config_and_env(self):
+        path = self.tmp / "live.toml"
+        path.write_text(
+            "[live]\nauto_analyze = false\nauto_analyze_working = false\n"
+        )
+        cfg = config.load_config(path)
+        self.assertFalse(cfg.live_auto_analyze)
+        self.assertFalse(cfg.live_auto_analyze_working)
+
+        with mock.patch.dict(os.environ, {
+            "PASE_LIVE_AUTO_ANALYZE": "1",
+            "PASE_LIVE_AUTO_ANALYZE_WORKING": "0",
+        }):
+            cfg = config.load_config(path)
+        self.assertTrue(cfg.live_auto_analyze)
+        self.assertFalse(cfg.live_auto_analyze_working)
 
     def test_toml_shape_and_env_override(self):
         path = self.tmp / "config.toml"

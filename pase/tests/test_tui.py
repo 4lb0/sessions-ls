@@ -858,5 +858,249 @@ class PtySmokeTest(PaseTest):
         self.assertNotIn("Traceback", text)
 
 
+class ColourTest(unittest.TestCase):
+    def live_view(self, kind="claude", source=None, pane="%1"):
+        return {
+            "key": f"{kind}:abc", "kind": kind, "session_id": "abc",
+            "status": "awaiting", "project": "izar", "title": "Ship it",
+            "name": "Ship it", "age": "2m",
+            "badges": ["[checkpoint]", "[unanalyzed]"],
+            "item": {"id": f"{kind}:abc"},
+            "tmux_pane": pane, "tmux_target": "dev:1.0",
+            "why": "ship the landing pages", "next_action": "curl sw.ar",
+            "source": source,
+        }
+
+    def test_live_row_title_uses_the_kind_colour(self):
+        opencode = tui.render_live_row(
+            self.live_view("opencode"), 100, color=True
+        )
+        claude = tui.render_live_row(self.live_view("claude"), 100, color=True)
+        self.assertIn("\x1b[1;36m", opencode)
+        self.assertIn("\x1b[2mizar", opencode)         # project dim
+        self.assertIn(tui.STATUS_COLORS["awaiting"], opencode)
+        self.assertIn("\x1b[1;35m", claude)
+        for line in (opencode, claude):
+            self.assertIn("Ship it", tui.strip_ansi(line))
+            self.assertLessEqual(
+                tui.cell_width(tui.strip_ansi(line)), 99
+            )
+
+    def test_live_preview_title_is_coloured_and_width_safe(self):
+        view = self.live_view("opencode")
+        line = tui.render_live_preview(view, 100, color=True)[0]
+        self.assertIn("\x1b[1;36mopencode:abc", line)   # key, kind colour
+        self.assertIn("\x1b[2mizar", line)              # project dim
+        self.assertIn(tui.STATUS_COLORS["awaiting"], line)
+        self.assertIn("\x1b[2m2m", line)                # age dim
+        self.assertIn(tui.BADGE_COLORS["[checkpoint]"], line)
+        self.assertLessEqual(tui.cell_width(tui.strip_ansi(line)), 99)
+
+        claude = tui.render_live_preview(
+            self.live_view("claude"), 100, color=True
+        )[0]
+        self.assertIn("\x1b[1;35mclaude:abc", claude)
+
+    def test_live_preview_without_colour_has_no_ansi(self):
+        lines = tui.render_live_preview(self.live_view(), 100, color=False)
+        self.assertNotIn("\x1b", "\n".join(lines))
+        self.assertIn("claude:abc", lines[0])
+        self.assertIn("izar", lines[0])
+        self.assertIn("awaiting", lines[0])
+        for line in lines:
+            self.assertLessEqual(tui.cell_width(line), 99)
+
+    def test_returns_preview_title_and_checkpoint_next(self):
+        checkpoint = make_view(next_action="from the checkpoint")
+        checkpoint["source"] = "user"
+        lines = tui.render_preview(checkpoint, 100, color=True)
+        self.assertIn(tui.TITLE_COLOR, lines[0])
+        next_line = next(line for line in lines if "from the checkpoint" in line)
+        self.assertIn(tui.STATUS_COLORS["working"], next_line)
+        self.assertIn(tui.DIM, next_line)  # label is dim
+
+        brief = make_view(next_action="from the brief")
+        brief["source"] = "llm"
+        lines = tui.render_preview(brief, 100, color=True)
+        next_line = next(line for line in lines if "from the brief" in line)
+        self.assertNotIn(tui.STATUS_COLORS["working"], next_line)
+
+    def test_returns_detail_titles_labels_and_next(self):
+        lines = [
+            "w_ab12cd  active", "", "Why & Goal", "  ship it", "",
+            "Next action", "  run the tests",
+        ]
+        coloured = tui.colour_return_document(
+            lines, True, next_is_checkpoint=True
+        )
+        self.assertIn(tui.TITLE_COLOR, coloured[0])
+        self.assertIn(tui.DIM + "Why & Goal", coloured[2])
+        self.assertIn(
+            tui.STATUS_COLORS["working"] + "  run the tests", coloured[-1]
+        )
+        plain = tui.colour_return_document(
+            lines, False, next_is_checkpoint=True
+        )
+        self.assertEqual(plain, lines)
+        normal = tui.colour_return_document(
+            lines, True, next_is_checkpoint=False
+        )
+        self.assertNotIn(tui.STATUS_COLORS["working"], normal[-1])
+
+
+class JumpTest(unittest.TestCase):
+    def view(self, pane="%3", target="dev:2.1"):
+        return {
+            "key": "claude:abc", "item": {"id": "claude:abc"},
+            "tmux_pane": pane, "tmux_target": target,
+        }
+
+    def test_inside_tmux_switches_client_window_and_pane(self):
+        commands = tui.jump_commands(self.view(), env={"TMUX": "/tmp/tmux"})
+        self.assertEqual(commands, [
+            ["tmux", "switch-client", "-t", "%3"],
+            ["tmux", "select-window", "-t", "dev:2"],
+            ["tmux", "select-pane", "-t", "%3"],
+        ])
+
+    def test_outside_tmux_attaches_the_session(self):
+        commands = tui.jump_commands(self.view(), env={})
+        self.assertEqual(
+            commands, [["tmux", "attach-session", "-t", "dev"]]
+        )
+
+    def test_no_pane_means_no_jump(self):
+        self.assertEqual(tui.jump_commands(self.view(pane=""), env={}), [])
+
+    def test_nested_sessions_ls_tmux_shape_is_accepted(self):
+        view = {"tmux": {"pane": "%4", "target": "dev:3.0"}}
+        self.assertEqual(tui.jump_commands(view, env={"TMUX": "/tmp/t"}), [
+            ["tmux", "switch-client", "-t", "%4"],
+            ["tmux", "select-window", "-t", "dev:3"],
+            ["tmux", "select-pane", "-t", "%4"],
+        ])
+
+    def test_perform_jump_runs_the_commands_and_reports_failure(self):
+        calls = []
+
+        def fake_run(command):
+            calls.append(command)
+
+        self.assertTrue(tui.perform_jump(self.view(), run=fake_run))
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0][1], "switch-client")
+
+        def broken(command):
+            raise OSError("tmux missing")
+
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.assertFalse(tui.perform_jump(self.view(), run=broken))
+        self.assertIn("tmux jump failed", err.getvalue())
+
+
+class NavigationTest(unittest.TestCase):
+    def view(self, pane="%1"):
+        return {
+            "key": "claude:nav", "kind": "claude", "status": "awaiting",
+            "project": "pase", "title": "Nav", "name": "Nav", "age": "1m",
+            "badges": [], "item": {"id": "claude:nav"},
+            "tmux_pane": pane, "tmux_target": "dev:1.0",
+        }
+
+    def app(self, pane="%1"):
+        app = tui.PaseTui(None, mock.Mock(color=False), auto_analyze=False)
+        app.live.set_views([self.view(pane)])
+        return app
+
+    def test_live_enter_defers_the_jump_and_keeps_the_detail_on_right(self):
+        app = self.app()
+        app.handle("enter")
+        self.assertFalse(app.running)
+        self.assertIsNotNone(app.pending_jump)
+        self.assertEqual(app.pending_jump["tmux_pane"], "%1")
+
+        app = self.app()
+        with mock.patch.object(app.live, "document", return_value="D"):
+            app.handle("right")
+            self.assertEqual(app.live.mode, "detail")
+            app.handle("left")
+            self.assertEqual(app.live.mode, "list")
+            app.handle("l")
+            self.assertEqual(app.live.mode, "detail")
+            app.handle("h")
+            self.assertEqual(app.live.mode, "list")
+            app.handle("left")  # no-op on the live list
+            self.assertEqual(app.live.mode, "list")
+            self.assertTrue(app.running)
+
+    def test_enter_without_a_pane_shows_a_message_and_stays(self):
+        app = self.app(pane="")
+        app.handle("enter")
+        self.assertTrue(app.running)
+        self.assertIsNone(app.pending_jump)
+        self.assertIn("no tmux pane", app.state.message)
+
+    def test_detail_enter_jumps_and_esc_goes_back(self):
+        app = self.app()
+        with mock.patch.object(app.live, "document", return_value="D"):
+            app.handle("right")
+            self.assertEqual(app.live.mode, "detail")
+            app.handle("esc")
+            self.assertEqual(app.live.mode, "list")
+            app.handle("right")
+            app.handle("enter")
+        self.assertFalse(app.running)
+        self.assertIsNotNone(app.pending_jump)
+
+    def test_returns_keeps_enter_as_resume_and_arrows_navigate(self):
+        app = tui.PaseTui(None, mock.Mock(color=False), auto_analyze=False)
+        app.tab = "returns"
+        app.state.set_views([make_view(
+            sessions=[{"key": "claude:nav", "status": "awaiting",
+                       "tmux_pane": "%1", "tmux_target": "dev:1.0",
+                       "detached": 0}],
+        )])
+        with mock.patch.object(app.state, "document", return_value="R"):
+            app.handle("enter")
+            self.assertEqual(app.state.mode, "resume")
+            app.handle("left")
+            self.assertEqual(app.state.mode, "list")
+            app.handle("right")
+            self.assertEqual(app.state.mode, "detail")
+            app.handle("left")
+            self.assertEqual(app.state.mode, "list")
+            app.handle("left")  # returns list left switches to live
+        self.assertEqual(app.tab, "live")
+
+    def test_returns_detail_enter_jumps_to_the_attached_session(self):
+        app = tui.PaseTui(None, mock.Mock(color=False), auto_analyze=False)
+        app.tab = "returns"
+        app.state.set_views([make_view(
+            sessions=[{"key": "claude:nav", "status": "awaiting",
+                       "tmux_pane": "%1", "tmux_target": "dev:1.0",
+                       "detached": 0}],
+        )])
+        with mock.patch.object(app.state, "document", return_value="D"):
+            app.handle("right")
+            app.handle("enter")
+        self.assertFalse(app.running)
+        self.assertEqual(app.pending_jump["tmux_pane"], "%1")
+
+    def test_run_leaves_the_alt_screen_before_jumping(self):
+        app = tui.PaseTui(None, mock.Mock(color=False), auto_analyze=False)
+        app.live.set_views([self.view()])
+        app.terminal = mock.Mock()
+        order = []
+        app.terminal.leave.side_effect = lambda: order.append("leave")
+        app.jump_fn = lambda view: order.append("jump")
+        with mock.patch.object(app, "refresh_all"), \
+                mock.patch.object(app, "draw"), \
+                mock.patch("pase.tui.read_keys", return_value=["enter"]):
+            self.assertEqual(app.run(), 0)
+        self.assertEqual(order, ["leave", "jump"])
+
+
+
+
 if __name__ == "__main__":
     unittest.main()
