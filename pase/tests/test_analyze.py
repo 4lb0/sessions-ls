@@ -140,46 +140,35 @@ class AnalyzeCommandTest(PaseTest):
         self.assertEqual(item["next_action"], "Run pytest tests/test_auth.py")
         self.assertIsNone(item["saved_item"])
 
-    def test_save_creates_then_appends_to_an_analysis_item(self):
+    def test_analysis_caches_a_brief_and_creates_no_work_items(self):
         self.synced(("wait", "awaiting"))
         with mock.patch("urllib.request.urlopen",
                         return_value=FakeResponse(VALID)):
             code, out, _err = self.run_analyze("--save", "--json")
             self.assertEqual(code, 0)
-            first = json.loads(out)["sessions"][0]["saved_item"]
-            self.assertTrue(first and first.startswith("w_"))
+            payload = json.loads(out)["sessions"][0]
+            self.assertTrue(payload["cached"])
+            self.assertIsNone(payload["saved_item"])
 
             code, out, _err = self.run_analyze("--save", "--json")
-            second = json.loads(out)["sessions"][0]["saved_item"]
-        self.assertEqual(first, second)
+            self.assertEqual(code, 0)
 
         conn = self.connect()
-        item = db.resolve_item(conn, first)
-        self.assertEqual(item["origin"], "analysis")
         self.assertEqual(
-            conn.execute(
-                "SELECT COUNT(*) FROM work_items WHERE origin='analysis'"
-            ).fetchone()[0],
-            1,
+            conn.execute("SELECT COUNT(*) FROM work_items").fetchone()[0], 0
         )
-        snapshots = conn.execute(
-            "SELECT * FROM snapshots WHERE work_item_id=? ORDER BY id",
-            (first,),
+        self.assertEqual(
+            conn.execute("SELECT COUNT(*) FROM snapshots").fetchone()[0], 0
+        )
+        briefs = conn.execute(
+            "SELECT * FROM session_briefs WHERE session_key='claude:wait'"
         ).fetchall()
-        self.assertEqual(len(snapshots), 2)
-        self.assertTrue(all(row["source"] == "llm" for row in snapshots))
-        session = conn.execute(
-            "SELECT * FROM sessions WHERE key='claude:wait'"
-        ).fetchone()
-        self.assertEqual(session["work_item_id"], first)
+        self.assertEqual(len(briefs), 1)
+        self.assertEqual(briefs[0]["source"], "llm")
+        self.assertEqual(briefs[0]["next_action"], "Run pytest tests/test_auth.py")
+        self.assertGreater(briefs[0]["upto_event_id"], 0)
 
-        # Hidden by default, visible with --all and marked [analysis].
-        self.assertNotIn(first, inbox.render_inbox(conn, self.cfg))
-        all_text = inbox.render_inbox(conn, self.cfg, show_all=True)
-        self.assertIn(first, all_text)
-        self.assertIn("[analysis]", all_text)
-
-    def test_save_never_overwrites_a_checkpoint(self):
+    def test_analysis_caches_a_brief_without_overwriting_a_checkpoint(self):
         ds = self.synced(("cp", "awaiting"))[0]
         conn = self.connect()
         now = int(time.time())
@@ -203,11 +192,11 @@ class AnalyzeCommandTest(PaseTest):
 
         with mock.patch("urllib.request.urlopen",
                         return_value=FakeResponse(VALID)):
-            code, out, err = self.run_analyze("--save", "--json")
+            code, out, _err = self.run_analyze("--save", "--json")
         self.assertEqual(code, 0)
         payload = json.loads(out)["sessions"][0]
+        self.assertTrue(payload["cached"])
         self.assertIsNone(payload["saved_item"])
-        self.assertIn("checkpointed", err)
 
         rows = conn.execute(
             "SELECT * FROM snapshots WHERE work_item_id=?", (item,)
@@ -216,8 +205,26 @@ class AnalyzeCommandTest(PaseTest):
         self.assertEqual(rows[0]["source"], "user")
         self.assertEqual(rows[0]["why_goal"], "user checkpoint")
         self.assertEqual(rows[0]["next_action"], "keep the checkpoint")
+        brief = conn.execute(
+            "SELECT * FROM session_briefs WHERE session_key=?", (ds.key,)
+        ).fetchone()
+        self.assertIsNotNone(brief)
 
-    def test_save_moves_away_from_a_legacy_session_item(self):
+        # The live view prefers the checkpoint's next action over the brief.
+        from pase import live
+        from pase.models import DiscoveredSession
+        discovered = DiscoveredSession(
+            kind="claude", session_id="cp", status="awaiting",
+            name="cp", cwd=ds.cwd, last_activity=ds.last_activity,
+            transcript_kind="jsonl", transcript_path=ds.transcript_path,
+        )
+        with mock.patch("pase.sessions_ls.discover",
+                        return_value=[discovered]):
+            view = live.build(conn, self.cfg)["sessions"][0]
+        self.assertEqual(view["next_action"], "keep the checkpoint")
+        self.assertIn("[checkpoint]", view["badges"])
+
+    def test_analysis_leaves_a_legacy_session_item_alone(self):
         ds = self.synced(("legacy", "awaiting"))[0]
         conn = self.connect()
         legacy = db.create_work_item(conn, now_ts=int(time.time()))
@@ -230,15 +237,20 @@ class AnalyzeCommandTest(PaseTest):
                         return_value=FakeResponse(VALID)):
             code, out, _err = self.run_analyze("--save", "--json")
         self.assertEqual(code, 0)
-        saved = json.loads(out)["sessions"][0]["saved_item"]
-        self.assertNotEqual(saved, legacy)
-        self.assertEqual(db.resolve_item(conn, saved)["origin"], "analysis")
+        self.assertIsNone(json.loads(out)["sessions"][0]["saved_item"])
         self.assertEqual(
             conn.execute(
                 "SELECT COUNT(*) FROM snapshots WHERE work_item_id=?",
                 (legacy,),
             ).fetchone()[0],
             0,
+        )
+        self.assertEqual(
+            conn.execute(
+                "SELECT COUNT(*) FROM session_briefs WHERE session_key=?",
+                (ds.key,),
+            ).fetchone()[0],
+            1,
         )
 
     def test_failure_is_isolated_to_one_session(self):

@@ -1,8 +1,10 @@
 # PASE configuration — copy to ~/.config/pase/config.toml
 #
 # Every key below is optional. Environment variables win over this file.
-# PASE v2 is checkpoint-first: `pase checkpoint "<next action>"` creates an
-# item. Sync only discovers sessions and ingests transcript deltas by default.
+# `pase` (no command) is the expanded live `sessions-ls` list; `pase returns`
+# is the checkpoint list and `pase checkpoint "<next action>"` is the only thing
+# that creates an item. `pase analyze` caches a per-session brief (no items).
+# Sync only discovers sessions and ingests transcript deltas by default.
 # Local Ollama defaults to a 2048-token context, so the digest is deliberately
 # small (6000 chars ≈ 1500 tokens). See pase/README.md to raise it.
 
@@ -56,6 +58,8 @@ auto_analyze = false
 analyze_on_invocation = false
 
 [inbox]
+# These settings apply to `pase returns` (the checkpoint list), not to the
+# default live view: `pase` always lists exactly what sessions-ls shows.
 # The return view only shows deliberate checkpoints; --all shows legacy items.
 only_checkpointed = true
 max_rows = 5

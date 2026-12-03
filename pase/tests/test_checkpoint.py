@@ -404,17 +404,17 @@ class CliReturnTest(PaseTest):
         )
         conn.commit()
 
-        code, out, _ = self.run_cli()
+        code, out, _ = self.run_cli("returns")
         self.assertEqual(code, 0)
         self.assertIn("visible why", out)
         self.assertNotIn("hidden legacy", out)
 
-        code, out, _ = self.run_cli("--all")
+        code, out, _ = self.run_cli("returns", "--all")
         self.assertEqual(code, 0)
         self.assertIn("hidden legacy", out)
         self.assertIn("[legacy]", out)
 
-        code, out, _ = self.run_cli("--json")
+        code, out, _ = self.run_cli("returns", "--json")
         self.assertEqual(code, 0)
         payload = json.loads(out)
         self.assertEqual(payload["count"], 1)
@@ -422,7 +422,7 @@ class CliReturnTest(PaseTest):
         self.assertEqual(payload["items"][0]["next_action"], "visible")
         self.assertIn("resume", payload["items"][0])
 
-        code, out, _ = self.run_cli("--all", "--json")
+        code, out, _ = self.run_cli("returns", "--all", "--json")
         payload = json.loads(out)
         self.assertEqual(payload["count"], 2)
         self.assertTrue(any(item["legacy"] for item in payload["items"]))

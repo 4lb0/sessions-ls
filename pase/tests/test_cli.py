@@ -47,7 +47,7 @@ class CliTest(PaseTest):
             cwd=REPO, capture_output=True, text=True, timeout=30, env=env,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("No checkpoints yet", proc.stdout)
+        self.assertIn("No live sessions", proc.stdout)
 
     def test_no_sync_never_runs_reconciliation(self):
         with mock.patch("pase.cli._auto_sync", side_effect=AssertionError("sync ran")):
@@ -55,7 +55,7 @@ class CliTest(PaseTest):
             with redirect_stdout(out), redirect_stderr(err):
                 code = cli.main(["--no-sync", "show", "w_missing"])
         self.assertEqual(code, 1)
-        self.assertIn("no such work item", err.getvalue())
+        self.assertIn("no such live session or work item", err.getvalue())
 
     def test_default_command_runs_opportunistic_sync(self):
         calls = []
@@ -65,7 +65,7 @@ class CliTest(PaseTest):
                 code = cli.main([])
         self.assertEqual(code, 0)
         self.assertEqual(len(calls), 1)
-        self.assertIn("No checkpoints yet", out.getvalue())
+        self.assertIn("No live sessions", out.getvalue())
 
     def test_invalid_config_value_exits_two_without_traceback(self):
         bad = self.tmp / "bad.toml"

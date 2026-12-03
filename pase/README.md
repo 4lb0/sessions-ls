@@ -12,17 +12,22 @@ pase checkpoint "arreglar el mock de auth" \
   --done "vitest instalado" --remaining "mock roto"
 ```
 
-That deliberate checkpoint is the only thing that creates a work item. The
-default `pase` view is a short return list (at most five items) with the one
-next action, so coming back after hours or days costs one glance, not a
-transcript read.
+That deliberate checkpoint is the only thing that creates a work item.
+
+`sl` (sessions-ls) is the navigator. **The default `pase` view is an expanded
+`sl` list**: exactly the live sessions `sl` shows, in the same order and with
+the same status/name/age, plus `why` (first prompt), `last` (latest assistant
+or tool line) and `next` (checkpoint, then cached brief, else
+`[unanalyzed]`). `pase returns` is the deliberately short checkpoint return
+list (at most five items) with the one next action, so coming back after hours
+or days costs one glance, not a transcript read.
 
 Sessions are evidence, never the source of an item. `pase sync` discovers
-Claude Code / OpenCode sessions and ingests transcript deltas so `resume` has
-real refs; it does not create items and does not call the model by default.
-Git is ground truth for done/dirty. The LLM remains available as optional
-polish (`pase sync --analyze`, `analyze_on_invocation`), never on the
-checkpoint path.
+Claude Code / OpenCode sessions and ingests transcript deltas so the live view,
+`show` and `resume` have real refs; it does not create items and does not call
+the model by default. Git is ground truth for done/dirty. The LLM remains
+available as optional polish (`pase analyze`, `pase sync --analyze`,
+`analyze_on_invocation`), never on the checkpoint path.
 
 The five-field snapshot is still what `show` and `resume` render:
 
@@ -68,10 +73,12 @@ PASE_DB=/tmp/pase-dev.db python3 -m pase sync
 ```
 pase checkpoint "<next action>" [--why TEXT] [--done TEXT] [--remaining TEXT]
                                 [--blocked] [--session REF] [--project PATH]
-pase                       # return view: at most five checkpointed items
-pase --all                 # every active item, including legacy sessions
-pase --json                # the same view as JSON
-pase show <id>             # full snapshot, sessions, live git state
+pase                       # live expanded list: exactly the sessions sl shows
+pase --json                # the same live list as JSON
+pase show <session-or-id>  # full expansion (why, events, brief, git) or item
+pase returns               # checkpoint return view: at most five items
+pase returns --all         # every active item, including legacy/analysis
+pase returns --json        # the same return view as JSON
 pase resume <id> [--copy]  # briefing + paste-ready continuation prompt
 pase done <id>
 pase dismiss <id>
@@ -84,7 +91,7 @@ pase split <id> <session>
 pase sync [--analyze] [--watch] [--interval N]
 pase analyze [--backend ollama|deepseek|opencode] [--model M] [--session REF]
              [--all] [--save] [--json] [--timeout S]
-pase tui                   # optional full-screen return view (needs a TTY)
+pase tui                   # optional full-screen live/returns view (needs a TTY)
 ```
 
 Global `--no-sync` skips the opportunistic reconciliation that normally runs
@@ -111,9 +118,37 @@ Session references are `kind:session_id` (`claude:uuid`,
   and writes an append-only snapshot with `source = 'user'`. It never calls the
   LLM.
 
-### Return view
+### Live expanded view (default `pase`)
 
-The default `pase` prints at most `[inbox] max_rows = 5` items with a user
+`pase` calls `sessions-ls --json` and prints one compact block per live session,
+in exactly `sl`'s order and with its status/name/age. If discovery fails it
+falls back to the DB's non-detached sessions. Each block has:
+
+```
+claude    izar         awaiting   2m  login bug
+  why: Fix the login bug in src/auth.py and add a regression test
+  last: assistant: Found the inverted session check. Test added. (2m)
+  next: Run pytest tests/test_auth.py  [analyzed]
+  git: main 2 changed
+```
+
+- `why` — the first user prompt, cleaned and truncated.
+- `last` — the latest assistant natural-language event, else the latest tool
+  summary; labelled `assistant:` / `tool:` and aged.
+- `next` — the latest user checkpoint's next action for the session, else the
+  cached LLM brief's next action, else `-`.
+- `git` — branch + dirty marker when the cwd is a repo.
+- Badges: `[checkpoint]`, `[analyzed]`, `[unanalyzed]`, `[stale]` (the brief is
+  older than the latest stored event).
+
+The view is read-only: it never creates work items. New discovered sessions are
+upserted and their transcript deltas ingested by the normal pre-command sync.
+`pase --json` emits the same list (`source`, `count`, `sessions` with `why`,
+`last`, `next_action`, `git`, `badges`, `recent`).
+
+### Return view (`pase returns`)
+
+`pase returns` prints at most `[inbox] max_rows = 5` items with a user
 checkpoint, most recent first, then dirty, then activity. Each item is two
 compact lines:
 
@@ -122,16 +157,17 @@ w_ab12cd  all1*   2h  ●  why: correr los tests del front
                          next: arreglar el mock de auth y volver a correr vitest
 ```
 
-Badges (`[blocked]`, `[unclear]`, `[legacy]`, `[stale]`) appear only when true;
-`*` marks a dirty repo. With no checkpoints it prints exactly:
+Badges (`[blocked]`, `[unclear]`, `[legacy]`, `[analysis]`, `[stale]`) appear
+only when true; `*` marks a dirty repo. With no checkpoints it prints exactly:
 
 ```
 No checkpoints yet. Run `pase checkpoint '<next action>'` when you stop working.
 ```
 
-It never falls back to session-created items. `pase --all` shows every active
-item (legacy ones carry `[legacy]`); `pase --json` emits the same two views as
-structured JSON.
+It never falls back to session-created items. `pase returns --all` shows every
+active item (legacy ones carry `[legacy]`); `pase returns --json` emits the same
+views as structured JSON. `pase --all` still opens the old return view for
+muscle memory, but the documented spelling is `pase returns --all`.
 
 ### Semantics worth knowing
 
@@ -150,66 +186,73 @@ structured JSON.
 - **Only a checkpoint creates an item** under the v2 defaults. Use `link`,
   `merge` and `split` to correct grouping; automatic LLM grouping is deferred.
 
-## Interactive return view (`pase tui`)
+## Interactive view (`pase tui`)
 
-`pase tui` is a full-screen browser for the same short list, styled like
-`sessions-ls`: alternate screen, raw mode, hidden cursor, a header with counts
-and a clock, a dim rule, one-line rows, a preview pane for the selected item,
-and a footer of hints. It requires a terminal on stdin and stdout; otherwise it
-prints a clear message and exits 2. It does **not** run the opportunistic sync
-on entry, so it opens instantly — press `S` for a deterministic pass.
+`pase tui` is a full-screen browser in the `sessions-ls` visual language:
+alternate screen, raw mode, hidden cursor, a header with counts and a clock, a
+dim rule, one-line rows, a preview pane for the selected row, and a footer of
+hints. It requires a terminal on stdin and stdout; otherwise it prints a clear
+message and exits 2. It does **not** run the opportunistic sync on entry, so it
+opens instantly — press `S` for a deterministic pass.
 
-The layout is:
+It opens on the **live** tab (the same sessions as `sl`), with a preview pane.
+`Tab` or `v` switches to **returns** (the checkpoint list); the same key comes
+back. The layout is:
 
 ```
-pase   3 items · 1 dirty · 1 blocked                  updated 12:03:04
+pase   live · 2 sessions · 1 working · 1 awaiting        updated 12:03:04
 ────────────────────────────────────────────────────────────────────
- 1 ❯ ● w_ab12cd  all1    correr los tests del front       2h  [blocked]
- 2   ● w_cd34ef  pase    …
+ 1 ❯ ○ awaiting  claude   2m  login    Fix the login bug
+ 2   ⠋ working   claude   3m  release  Write the release notes
 ────────────────────────────────────────────────────────────────────
-  w_ab12cd  all1  [blocked]
-  why     correr los tests del front
-  done    vitest instalado
-  git     main · 2 changed
-  remain  mock roto
-  next    arreglar el mock de auth
-  sess    claude:abc awaiting dev:1.0
-  resume  pase resume w_ab12cd
+  claude:abc  login  awaiting  2m  [checkpoint] [analyzed]
+  why       Fix the login bug in src/auth.py
+  last      assistant: Found the inverted check. (2m)
+  next      Run pytest tests/test_auth.py
+  git       main 2 changed
+  key       claude:abc
+  transcript /home/me/.claude/projects/…/abc.jsonl
+  events
+    you       Fix the login bug in src/auth.py  2m
+    assistant Found the inverted check.        2m
 ────────────────────────────────────────────────────────────────────
-  ↑↓/jk move   ⏎ resume   r detail   c copy   / filter   1-0   a all …
+  ↑↓/jk move   ⏎ expand   r analyze   Tab returns   / filter   R refresh …
 ```
 
-Glyphs: `●` active with a next action, `!` blocked/needs a decision, `○` stale
-(>3 days since the checkpoint), `?` no checkpoint/legacy, `✓` done (only in an
-explicit closed-item view). Narrow terminals drop badge/age columns first and
-then the preview; rows never wrap and the last terminal column is never written.
-With `NO_COLOR` there is no ANSI colour and `>` marks the selection.
+Live glyphs follow `sl`: `⠋` working, `○` awaiting, `?` question, `!`
+approval. The returns tab keeps PASE glyphs: `●` active with a next action,
+`!` blocked/needs a decision, `○` stale (>3 days since the checkpoint), `?`
+no checkpoint/legacy, `✓` done. Narrow terminals drop badge/age columns first
+and then the preview; rows never wrap and the last terminal column is never
+written. With `NO_COLOR` there is no ANSI colour and `>` marks the selection.
 
 The TUI is read-only with respect to work-item state: `done`, `dismiss` and
-`snooze` stay in the plain CLI. It can copy the continuation prompt and run a
-deterministic `sync` (never the LLM).
+`snooze` stay in the plain CLI. It can copy (the expansion on live, the
+continuation prompt on returns) and run a deterministic `sync` (never the
+LLM). `r` on live analyzes the selected session and caches its brief.
 
 | Key | Action |
 | --- | --- |
+| `Tab` / `v` | switch live ↔ returns |
 | `↑`/`↓`, `j`/`k` | move the cursor |
-| `g` / `G` | first / last item |
+| `g` / `G` | first / last row |
 | `1`-`9`, `0` | jump to the first ten visible rows |
-| `/` | filter: terms are ANDed and matched against id, project, why, next action and status; accents and case are ignored (`Enter` applies, `Esc` cancels, `⌫` erases, `Ctrl-U` clears) |
-| `Enter` | open the resume briefing (cached) |
-| `r` | open the full detail view (snapshot, sessions, live git) |
-| `c` | copy the continuation prompt (`pbcopy`/`wl-copy`/`xclip`/`xsel`) |
-| `a` | toggle `--all` (legacy items included) |
-| `R` | re-read the database and git |
+| `/` | filter: terms are ANDed and matched against key/kind/name/project/why/last/next/status; accents and case are ignored (`Enter` applies, `Esc` cancels, `⌫` erases, `Ctrl-U` clears) |
+| `Enter` | live: open the full expansion · returns: open the resume briefing (cached) |
+| `r` | live: analyze the selected session and cache its brief · returns: full detail |
+| `c` | copy the live expansion, or the continuation prompt on returns (`pbcopy`/`wl-copy`/`xclip`/`xsel`) |
+| `a` | returns tab: toggle `--all` (legacy/analysis items included) |
+| `R` | refresh the live list + briefs (fresh `sessions-ls`), or the return view + git |
 | `S` | run `sync` with `analyze=False`, then refresh, showing a status line |
 | `?` | help overlay (`Esc`/`Enter` closes) |
 | `q` / `Esc` | quit (from the list) |
 
 In detail and resume views, `↑`/`↓` scroll one line, `PgUp`/`PgDn` scroll a
-page, `g`/`G` jump to the top/bottom, `c` copies, `r` switches between detail
-and resume, and `Esc`/`Backspace` returns to the list; `q` still quits. Long
-document lines wrap at the terminal width. The preview and detail/resume
-documents render once and are cached until `R`, so moving around never shells
-out to git.
+page, `g`/`G` jump to the top/bottom, `c` copies, `Esc`/`Backspace` returns to
+the list, and `q` still quits. On the returns tab, `r` switches between detail
+and resume; the live detail is the session expansion. Long document lines wrap
+at the terminal width. The preview and detail/resume documents render once and
+are cached until `R`, so moving around never shells out to git.
 
 The screen enters the alternate buffer, hides the cursor and restores both on
 every exit path (normal quit, `Ctrl-C`, exception, `SIGINT`/`SIGTERM`). Rows
@@ -299,14 +342,17 @@ and are opened read-only.
 Raw payloads, tool results, file contents, grep dumps, base64 and ANSI are never
 stored as events and never reach the model.
 
-## Storage, snapshots and the return view
+## Storage, snapshots and views
 
 Storage is SQLite without an ORM: `work_items`, append-only `snapshots`,
 `sessions`, `session_cursors`, `analysis_queue`, `user_actions`,
-`prompt_templates`, plus an `events` table for dedupe/digest input. The schema
-version lives in `meta`; init is idempotent. Schema v2 adds `origin`, `cwd`,
-`project`, `checkpoint_at` and `blocked` to `work_items`; an existing v1 DB is
-migrated in place and its items keep `origin='session'` (legacy).
+`prompt_templates`, `events` (dedupe/digest input) and `session_briefs` (the
+live view's cached LLM brief, one row per session). The schema version lives in
+`meta`; init is idempotent. Schema v2 added `origin`, `cwd`, `project`,
+`checkpoint_at` and `blocked` to `work_items`; schema v3 adds `session_briefs`.
+An existing DB is migrated in place and its items keep `origin='session'`
+(legacy). A brief stores the five snapshot fields, classification, unclear,
+source, `upto_event_id` and `git_json`; it never creates a work item.
 
 A checkpoint always writes a snapshot with `source='user'`; it is never
 overwritten by the model. If opt-in analysis is enabled and no model is
@@ -322,12 +368,13 @@ Placeholder model output is rejected rather than stored: bare affirmatives
 progress`, field-name echoes) become empty, and ANSI/C0 control characters are
 stripped from every value.
 
-Return-view exclusions: `done`, `dismissed`, items inside their snooze window,
+`pase returns` exclusions: `done`, `dismissed`, items inside their snooze window,
 and by default items whose live sessions are all still `working` (config
 `hide_working`) unless the item is blocked. Legacy items are hidden unless
 `--all`. Order: most recent user checkpoint first, then dirty git, then most
 recent activity. An item with no snapshot is only shown when a session is
-actually awaiting/blocked, so a blank row can never be rendered.
+actually awaiting/blocked, so a blank row can never be rendered. The live
+`pase` view has none of these exclusions: it lists every session `sl` shows.
 
 The state directory is created `0700` and the SQLite file `0600`, independent
 of the process umask (existing shared parents such as `/tmp` are left alone).
@@ -350,7 +397,6 @@ pase analyze                          # awaiting/question/approval/unknown
 pase analyze --all                    # also sessions still working
 pase analyze --session claude:abc123  # exactly one tracked session
 pase analyze --json                   # machine-readable report
-pase analyze --save                   # persist a snapshot on an analysis item
 pase analyze --backend deepseek       # per-run backend override
 pase analyze --backend opencode --model deepseek/deepseek-v4-pro
 ```
@@ -367,23 +413,26 @@ For each selected session it builds a bounded digest from the stored events,
 read-only git state, and the previous snapshot when the session is attached to
 an item, then runs the same analyst prompt/schema/coercion/retry path as sync.
 The plain report shows key, project, status, why, done, decisions, remaining,
-next action and classification. `--json` returns the same fields plus
-`saved_item` (and `error` for a failed session).
+next action and classification. `--json` returns the same fields plus `cached`
+(and `error` for a failed session).
 
-`--save` is deliberately conservative:
+The result is always written to `session_briefs` (one row per session) and the
+live view reads it immediately:
 
-- a session attached to a checkpointed item (`origin='checkpoint'`) is **not**
-  overwritten — checkpoints are authoritative — and the command says so;
-- a session already attached to an analysis item appends the snapshot;
-- otherwise a new work item with `origin='analysis'` is created, the session is
-  attached to it and the snapshot is stored with `source='llm'`.
+- **No work item is ever created** and no snapshot is written on this path.
+- A checkpointed session is **not** overwritten; the brief is still cached, but
+  the live view keeps the checkpoint's next action and `[checkpoint]` badge.
+- `--save` is accepted for compatibility and means "cache the brief" (which is
+  now always on).
+- A brief older than the latest stored event turns into `[stale]`. Re-run
+  `pase analyze --session …` to refresh it.
 
-Analysis items are hidden from the default `pase` view and shown by
-`pase --all` with an `[analysis]` badge. Failures are isolated per session
-(one broken session does not stop the rest); the exit code is 1 only when every
-selected session failed or the backend is unavailable. Calls are sequential,
-one session at a time. `pase analyze` never runs automatically from `pase` or
-`pase tui`.
+Legacy analysis items written by older builds remain readable in
+`pase returns --all` with an `[analysis]` badge, but nothing new creates them.
+Failures are isolated per session (one broken session does not stop the rest);
+the exit code is 1 only when every selected session failed or the backend is
+unavailable. Calls are sequential, one session at a time. `pase analyze` never
+runs automatically from `pase` or `pase tui` (the TUI's `r` is explicit).
 
 ## LLM backends
 
@@ -532,8 +581,10 @@ safe to overlap thanks to the lock (a second run exits immediately).
   its parent.
 - Only a deliberate checkpoint creates an item under the default config. Grouping
   is manual (`link`, `merge`, `split`); automatic semantic grouping is deferred.
-- Legacy items created by the old session auto-flow stay in the DB, hidden until
-  `pase --all` (or a checkpoint promotes one to `origin='checkpoint'`).
+- Legacy items created by the old session auto-flow stay in the DB, hidden from
+  `pase returns` until `--all` (or a checkpoint promotes one to
+  `origin='checkpoint'`). The live `pase` view is session-based, so it shows a
+  live session even when no checkpoint exists.
 - No web UI, notifications, agent orchestration, or autonomous execution.
 - Git state is a read-only snapshot (branch, short status, diffstat); full diffs
   never enter prompts.

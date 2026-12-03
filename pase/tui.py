@@ -24,7 +24,7 @@ import time
 import tty
 import unicodedata
 
-from . import db, inbox, sync
+from . import analysis, db, inbox, live, sync
 
 MIN_WIDTH = 40
 MIN_HEIGHT = 10
@@ -70,6 +70,19 @@ BADGE_COLORS = {
     "[legacy]": "\x1b[2m",
     "[analysis]": "\x1b[36m",
     "[stale]": "\x1b[2m",
+    "[checkpoint]": "\x1b[32m",
+    "[analyzed]": "\x1b[36m",
+    "[unanalyzed]": "\x1b[33m",
+}
+
+# sessions-ls status glyphs (the spinner is static here: the TUI redraws on
+# input/refresh, not on a one-second animation tick).
+STATUS_GLYPHS = {
+    "working": "⠋",
+    "awaiting": "○",
+    "question": "?",
+    "approval": "!",
+    "unknown": "?",
 }
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -212,13 +225,21 @@ def fold_text(text: str) -> str:
 def view_search_text(view: dict) -> str:
     item = _value(view, "item", {}) or {}
     statuses = _value(view, "statuses", []) or []
+    last = _value(view, "last", {}) or {}
     return fold_text(" ".join([
         str(_value(item, "id", "")),
+        str(_value(view, "key", "")),
+        str(_value(view, "kind", "")),
+        str(_value(view, "name", "")),
+        str(_value(view, "title", "")),
+        str(_value(view, "status", "")),
         str(_value(view, "project", "")),
         str(_value(view, "why", "")),
         str(_value(view, "next_action", "")),
         str(_value(view, "remaining", "")),
         str(_value(view, "classification", "")),
+        str(_value(last, "label", "")),
+        str(_value(last, "text", "")),
         " ".join(str(badge).strip("[]") for badge in _value(view, "badges", []) or []),
         " ".join(str(status) for status in statuses),
     ]))
@@ -401,6 +422,147 @@ def render_preview(view: dict | None, width: int, color: bool = False,
     else:
         field("sess", "(checkpoint only — no session attached)")
     field("resume", f"pase resume {item_id}")
+    return lines[:max_lines]
+
+
+# ---------------------------------------------------------------------------
+# live tab rows (sessions-ls visual language + PASE expansion)
+# ---------------------------------------------------------------------------
+
+def live_glyph(view: dict) -> tuple[str, str]:
+    status = str(_value(view, "status", "") or "unknown")
+    return STATUS_GLYPHS.get(status, "?"), status
+
+
+def render_live_row(view: dict, width: int, selected: bool = False,
+                    color: bool = False, now: float | None = None,
+                    index: int = 0) -> str:
+    """One live session as a single, non-wrapping, width-aware line."""
+    budget = max(1, int(width) - 1)
+    status = str(_value(view, "status", "") or "unknown")
+    glyph, glyph_kind = live_glyph(view)
+    kind = one_line(str(_value(view, "kind", "") or "-"))
+    project = one_line(str(_value(view, "project", "") or "-"))
+    title = one_line(str(_value(view, "title", "") or _value(view, "name", "")))
+    age = str(_value(view, "age", "") or "")
+    badges = [str(b) for b in (_value(view, "badges", []) or [])]
+    hot = HOTKEYS[index] if 0 <= index < len(HOTKEYS) else " "
+    mark = ("❯" if color else ">") if selected else " "
+
+    show_status = budget >= 52
+    show_kind = budget >= 44
+    show_age = budget >= 40
+    show_badges = budget >= 96
+
+    prefix_plain = f" {hot} {mark} {glyph} "
+    if show_status:
+        prefix_plain += pad(truncate(status, 9), 9) + " "
+    if show_kind:
+        prefix_plain += pad(truncate(kind, 8), 8) + " "
+    if show_age and age:
+        prefix_plain += f"{age:>4}  "
+    tail_plain = ""
+    if show_badges and badges:
+        tail_plain = "  " + " ".join(badges)
+
+    project_w = 0
+    if budget >= 66:
+        project_w = min(16, max(6, budget // 7))
+    room = budget - cell_width(prefix_plain) - cell_width(tail_plain)
+    body = ""
+    if project_w:
+        body += pad(truncate(project, project_w), project_w) + "  "
+    body += truncate(title or "(untitled)", max(0, room - cell_width(body)))
+    line = prefix_plain + body + tail_plain
+    line = truncate(line, budget).rstrip()
+
+    if color and selected:
+        return REVERSE + pad(strip_ansi(line), budget) + RESET
+    if color:
+        coloured_prefix = (
+            f" {hot} {mark} "
+            f"{_paint(glyph, STATUS_COLORS.get(glyph_kind, DIM), True)} "
+        )
+        if show_status:
+            coloured_prefix += pad(
+                _paint(truncate(status, 9), STATUS_COLORS.get(glyph_kind, DIM),
+                       True), 9
+            ) + " "
+        if show_kind:
+            coloured_prefix += pad(truncate(kind, 8), 8) + " "
+        if show_age and age:
+            coloured_prefix += f"{age:>4}  "
+        coloured_tail = ""
+        if show_badges and badges:
+            coloured_tail = "  " + "  ".join(
+                _paint(badge, BADGE_COLORS.get(badge, DIM), True)
+                for badge in badges
+            )
+        # Widths were computed on the plain prefix/body/tail; truncating the
+        # coloured string would count escape bytes as visible cells.
+        coloured = coloured_prefix + body + coloured_tail
+        plain = strip_ansi(coloured)
+        if cell_width(plain) > budget:
+            return truncate(plain, budget)
+        return coloured.rstrip()
+    return line
+
+
+def render_live_preview(view: dict | None, width: int, color: bool = False,
+                        max_lines: int = 14) -> list[str]:
+    """The preview pane for a live session: reason, tail, next, git, events."""
+    budget = max(1, int(width) - 1)
+    if view is None:
+        return []
+    key = str(_value(view, "key", "") or "")
+    project = one_line(str(_value(view, "project", "") or "")) or "-"
+    status = str(_value(view, "status", "") or "unknown")
+    age = str(_value(view, "age", "") or "")
+    badges = [str(b) for b in (_value(view, "badges", []) or [])]
+    lines: list[str] = []
+
+    title = f"  {key}  {project}  {status}  {age}"
+    if badges:
+        title += "  " + " ".join(badges)
+    lines.append(_paint(truncate(title, budget), BOLD, color))
+
+    def field(label: str, value: str) -> None:
+        text = one_line(value)
+        lines.append(
+            _paint(f"  {label:<8}", DIM, color)
+            + truncate(text, max(1, budget - 10))
+        )
+
+    field("why", str(_value(view, "why", "") or "") or "(no prompt stored)")
+    last = _value(view, "last", {}) or {}
+    last_text = one_line(str(_value(last, "text", "") or ""))
+    if last_text:
+        last_line = f"{_value(last, 'label', '')}: {last_text}"
+        if _value(last, "age", ""):
+            last_line += f" ({_value(last, 'age')})"
+    else:
+        last_line = "(no events yet)"
+    field("last", last_line)
+    field("next", str(_value(view, "next_action", "") or "") or "-")
+    field("git", str(_value(view, "git_label", "") or "no git repo"))
+    field("key", key)
+    transcript = str(_value(view, "transcript_path", "") or "")
+    field("transcript", transcript or "(none)")
+
+    recent = _value(view, "recent", []) or []
+    if recent:
+        lines.append(_paint("  events", DIM, color))
+        for event in recent[-4:]:
+            kind = str(_value(event, "kind", "") or "")
+            label = "you" if kind == "user" else kind
+            text = one_line(str(_value(event, "text", "") or ""))
+            stamp = str(_value(event, "age", "") or "")
+            prefix = f"    {label:<9}"
+            room = max(1, budget - cell_width(prefix) - 4)
+            suffix = f"  {stamp}" if stamp else ""
+            lines.append(
+                _paint(prefix, DIM, color) + truncate(text, room) + suffix
+            )
     return lines[:max_lines]
 
 
@@ -680,6 +842,81 @@ class TuiState:
         return ok
 
 
+class LiveState(TuiState):
+    """Selection/filter/cache for the live tab.
+
+    Rows are the same dicts ``live.build`` produces; they carry ``item.id`` so
+    the base selection machinery (preserve by id, filter, cursor) works
+    unchanged. Only refresh/preview/document differ.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.source = "sessions-ls"
+
+    def refresh(self, conn, cfg, now: float | None = None) -> bool:
+        keep = self.selected_id()
+        try:
+            doc = live.build(conn, cfg, now=time.time() if now is None else now)
+        except Exception as exc:  # a broken discovery must not kill the screen
+            self.message = f"live refresh failed: {exc}"
+            return False
+        self.all_views = list(doc.get("sessions") or [])
+        self.source = str(doc.get("source") or "")
+        self._apply(self.query, keep)
+        self.clear_cache()
+        return True
+
+    def preview(self, view: dict | None, width: int, color: bool,
+                max_lines: int) -> list[str]:
+        item_id = _view_id(view)
+        if not item_id:
+            return []
+        key = (item_id, width)
+        if key not in self.preview_cache:
+            self.preview_cache[key] = render_live_preview(
+                view, width, color=color, max_lines=14
+            )
+        return self.preview_cache[key][:max_lines]
+
+    def document(self, conn, cfg, item_id: str, kind: str) -> str:
+        cache_key = ("live", item_id)
+        if cache_key in self.detail_cache:
+            return self.detail_cache[cache_key]
+        try:
+            session = db.resolve_session(conn, item_id)
+            if session is None:
+                text = f"no such session: {item_id}"
+            else:
+                text = live.render_session_show(conn, cfg, session)
+        except Exception as exc:
+            text = f"session render failed: {exc}"
+            self.message = f"render failed: {exc}"
+        self.detail_cache[cache_key] = text
+        return text
+
+    def copy_selected(self) -> bool:
+        view = self.selected_view()
+        if view is None:
+            self.message = "nothing to copy"
+            return False
+        key = _view_id(view)
+        parts = [
+            f"session: {key}",
+            f"why: {_value(view, 'why', '') or '-'}",
+            f"last: {(_value(view, 'last', {}) or {}).get('text', '') or '-'}",
+            f"next: {_value(view, 'next_action', '') or '-'}",
+            f"git: {_value(view, 'git_label', '') or '-'}",
+        ]
+        try:
+            ok, message = inbox.copy_text("\n".join(parts))
+        except Exception as exc:
+            self.message = f"copy failed: {exc}"
+            return False
+        self.message = message if ok else f"copy failed: {message}"
+        return ok
+
+
 # ---------------------------------------------------------------------------
 # terminal handling
 # ---------------------------------------------------------------------------
@@ -755,11 +992,18 @@ class Terminal:
 # application
 # ---------------------------------------------------------------------------
 
+LIVE_HINTS = (
+    "  ↑↓/jk move   ⏎ expand   r analyze   Tab returns   c copy   / filter   "
+    "R refresh   ? help   q quit",
+    "  ↑↓/jk  ⏎ expand  r analyze  Tab returns  c copy  / filter  R  ?  q",
+    "  ↑↓  ⏎ expand  r  Tab  /  R  ?  q",
+    "  ↑↓  ⏎  r  /  q",
+)
 LIST_HINTS = (
     "  ↑↓/jk move   ⏎ resume   r detail   c copy   / filter   1-0 pick   "
-    "a all   S sync   R refresh   ? help   q quit",
-    "  ↑↓/jk  ⏎ resume  r detail  c copy  / filter  1-0  a all  S sync  R  ?  q",
-    "  ↑↓  ⏎ resume  r  c  /  a  S  R  ?  q",
+    "a all   Tab live   S sync   R refresh   ? help   q quit",
+    "  ↑↓/jk  ⏎ resume  r detail  c copy  / filter  1-0  a all  Tab live  S  R  ?  q",
+    "  ↑↓  ⏎ resume  r  c  /  a  Tab live  S  R  ?  q",
     "  ↑↓  ⏎  r  c  /  q",
 )
 DETAIL_HINTS = (
@@ -778,20 +1022,22 @@ HELP_HINTS = ("  esc/⏎ close   q quit",)
 HELP_LINES = (
     "pase · keys",
     "",
+    "  Tab / v        switch live <-> returns",
     "  ↑ ↓ / j k      move the cursor",
     "  g / G          first / last item",
     "  1-9, 0         jump to the first ten visible rows",
     "  /              filter (terms are ANDed, accents ignored)",
-    "  Enter          resume briefing (cached)",
-    "  r              full detail: snapshot, sessions, live git",
-    "  c              copy the continuation prompt",
-    "  a              toggle --all (legacy/analysis items included)",
-    "  R              re-read the database and git",
+    "  Enter          live: full expansion · returns: resume briefing",
+    "  r              live: analyze the selected session · returns: detail",
+    "  c              copy the continuation prompt (or the live expansion)",
+    "  a              returns tab: toggle --all (legacy/analysis items)",
+    "  R              refresh the live list + briefs / return view + git",
     "  S              run a deterministic sync (never the LLM)",
     "  ?              this help",
     "  q / Esc        quit",
     "",
-    "Glyphs: ● next action   ! blocked   ○ stale   ? legacy   ✓ done",
+    "Live glyphs (sl): ⠋ working   ○ awaiting   ? question   ! approval",
+    "Returns glyphs: ● next action   ! blocked   ○ stale   ? legacy   ✓ done",
     "Read-only: done / dismiss / snooze stay in the plain CLI.",
 )
 
@@ -801,7 +1047,11 @@ class PaseTui:
                  tick: float = 0.25) -> None:
         self.conn = conn
         self.cfg = cfg
+        # `state` stays the checkpoint return view for compatibility; the live
+        # expanded list is its own state and is the default tab.
         self.state = state or TuiState()
+        self.live = LiveState()
+        self.tab = "live"
         self.terminal = Terminal()
         self.color = color_enabled(cfg)
         self.running = True
@@ -809,12 +1059,21 @@ class PaseTui:
         self.tick = tick
         self._handlers: dict[int, object] = {}
 
+    def active_state(self) -> TuiState:
+        return self.live if self.tab == "live" else self.state
+
+    def _set_message(self, text: str) -> None:
+        # Keep both states in sync so existing status handling (and tests that
+        # inspect app.state.message) keeps working regardless of the tab.
+        self.live.message = text
+        self.state.message = text
+
     # -- lifecycle -----------------------------------------------------
     def run(self) -> int:
         self.terminal.enter()
         try:
             self._install_signals()
-            self.state.refresh(self.conn, self.cfg)
+            self.refresh_all(clear_cache=True, announce=False)
             self.draw()
             while self.running:
                 keys = read_keys(self.terminal.infd, self.tick)
@@ -868,18 +1127,28 @@ class PaseTui:
         try:
             self._handle(key)
         except Exception as exc:  # never let one key kill the screen
-            self.state.message = f"{type(exc).__name__}: {exc}"
+            self._set_message(f"{type(exc).__name__}: {exc}")
+
+    def toggle_tab(self) -> None:
+        self.tab = "returns" if self.tab == "live" else "live"
+        for state in (self.live, self.state):
+            state.mode = "list"
+            state.scroll = 0
+        self._set_message("")
 
     def _handle(self, key: str) -> None:
-        state = self.state
+        state = self.active_state()
         if state.mode == "help":
             if key in ("esc", "enter", "?"):
                 state.mode = "list"
             elif key in ("q", "quit"):
                 self.running = False
             return
+        if not state.editing_filter and key in ("tab", "v"):
+            self.toggle_tab()
+            return
         if state.mode == "detail":
-            self._handle_document(key, pause_key="r")
+            self._handle_document(key, pause_key=None)
             return
         if state.mode == "resume":
             self._handle_document(key, pause_key="r", alternate="detail")
@@ -913,21 +1182,28 @@ class PaseTui:
         elif len(key) == 1 and key.isdigit():
             state.jump(9 if key == "0" else int(key) - 1)
         elif key == "enter":
-            state.open_resume(self.conn, self.cfg)
+            if self.tab == "live":
+                state.open_detail(self.conn, self.cfg)
+            else:
+                state.open_resume(self.conn, self.cfg)
         elif key == "r":
-            state.open_detail(self.conn, self.cfg)
+            if self.tab == "live":
+                self.analyze_selected()
+            else:
+                state.open_detail(self.conn, self.cfg)
         elif key == "c":
             state.copy_selected()
         elif key == "a":
-            state.toggle_all()
-            self.refresh(clear_cache=True)
+            if self.tab == "returns":
+                state.toggle_all()
+                self.refresh(clear_cache=True)
         elif key == "R":
-            self.refresh(clear_cache=True)
+            self.refresh_all(clear_cache=True)
         elif key == "S":
             self.sync_now()
 
     def _handle_filter(self, key: str) -> None:
-        state = self.state
+        state = self.active_state()
         if key == "esc":
             state.cancel_filter()
         elif key == "enter":
@@ -949,7 +1225,7 @@ class PaseTui:
 
     def _handle_document(self, key: str, pause_key: str | None,
                          alternate: str | None = None) -> None:
-        state = self.state
+        state = self.active_state()
         if key in ("q", "quit"):
             self.running = False
         elif key in ("esc", "backspace"):
@@ -977,46 +1253,89 @@ class PaseTui:
                 state.open_resume(self.conn, self.cfg)
 
     # -- actions -------------------------------------------------------
-    def refresh(self, clear_cache: bool = True) -> None:
-        state = self.state
-        if clear_cache:
-            state.clear_cache()
+    def _refresh_state(self, state: TuiState) -> bool:
         before_id = state.selected_id()
         mode = state.mode
         if not state.refresh(self.conn, self.cfg):
-            return
+            return False
         if state.selected_id() != before_id or state.selected_view() is None:
             if mode in ("detail", "resume"):
                 state.back_to_list()
-                state.message = "item left the return view"
-                return
+                return True
         if mode in ("detail", "resume") and state.selected_id():
             state.document(
                 self.conn, self.cfg, state.selected_id(),
                 "detail" if mode == "detail" else "resume",
             )
-        state.message = "refreshed"
+        return True
+
+    def refresh(self, clear_cache: bool = True) -> None:
+        """Refresh the checkpoint return view (kept for compatibility)."""
+        if clear_cache:
+            self.state.clear_cache()
+        if self._refresh_state(self.state):
+            self._set_message("refreshed")
+
+    def refresh_all(self, clear_cache: bool = True,
+                    announce: bool = True) -> None:
+        """Re-read the live list (fresh sessions-ls), briefs and returns."""
+        if clear_cache:
+            self.live.clear_cache()
+            self.state.clear_cache()
+        ok_live = self._refresh_state(self.live)
+        ok_returns = self._refresh_state(self.state)
+        if announce:
+            self._set_message("refreshed" if ok_live and ok_returns
+                              else "refresh failed")
+
+    def analyze_selected(self) -> bool:
+        """Analyze the selected live session and cache its brief (LLM)."""
+        view = self.live.selected_view()
+        if view is None:
+            self._set_message("nothing selected")
+            return False
+        key = _view_id(view)
+        session = db.resolve_session(self.conn, key) if self.conn is not None \
+            else None
+        if session is None:
+            self._set_message(f"no such session: {key}")
+            return False
+        self._set_message(f"analyzing {key}…")
+        self.draw()
+        try:
+            analysis.preflight(self.cfg)
+            snapshot = analysis.analyze_session(
+                self.conn, self.cfg, session
+            )
+            live.cache_brief(self.conn, session, snapshot)
+        except (analysis.LLMUnavailable, analysis.LLMInvalid) as exc:
+            self._set_message(f"{key}: {exc}")
+            return False
+        except Exception as exc:
+            self._set_message(f"{key}: analysis failed: {exc}")
+            return False
+        self.live.clear_cache()
+        self.live.refresh(self.conn, self.cfg)
+        self._set_message(f"analyzed {key} · brief cached")
+        return True
 
     def sync_now(self) -> None:
-        state = self.state
-        state.message = "syncing…"
+        self._set_message("syncing…")
         self.draw()
         try:
             report = sync.run(self.cfg, analyze=False, log=lambda *_: None)
         except sync.LockHeld as exc:
-            state.message = f"sync skipped: {exc}"
+            self._set_message(f"sync skipped: {exc}")
             return
         except Exception as exc:
-            state.message = f"sync failed: {exc}"
+            self._set_message(f"sync failed: {exc}")
             return
-        state.clear_cache()
-        if not state.refresh(self.conn, self.cfg):
-            return
+        self.refresh_all(clear_cache=True, announce=False)
         if report.get("discovery_failed"):
             errors = report.get("errors") or ["discovery failed"]
-            state.message = f"sync: {errors[0]}"
+            self._set_message(f"sync: {errors[0]}")
             return
-        state.message = (
+        self._set_message(
             f"sync: {report.get('discovered', 0)} live, "
             f"{report.get('new', 0)} new, "
             f"{report.get('events', 0)} events, "
@@ -1028,7 +1347,7 @@ class PaseTui:
         return max(1, self.body_height() - 1)
 
     def document_lines(self) -> list[str]:
-        text = self.state.current_document(self.conn, self.cfg)
+        text = self.active_state().current_document(self.conn, self.cfg)
         width, _ = terminal_size()
         return wrap_text(text, max(1, width - 1))
 
@@ -1036,13 +1355,13 @@ class PaseTui:
         return max(0, len(self.document_lines()) - self.body_height())
 
     def scroll_by(self, delta: int) -> None:
-        self.state.scroll = max(
-            0, min(self.max_scroll(), self.state.scroll + delta)
-        )
+        state = self.active_state()
+        state.scroll = max(0, min(self.max_scroll(), state.scroll + delta))
 
     # -- drawing -------------------------------------------------------
     def status_visible(self) -> bool:
-        return bool(self.state.message and not self.state.editing_filter)
+        state = self.active_state()
+        return bool(state.message and not state.editing_filter)
 
     def body_height(self) -> int:
         _, height = terminal_size()
@@ -1082,19 +1401,48 @@ class PaseTui:
         return f"{code}{text}{RESET}" if self.color else text
 
     def _header(self, budget: int) -> str:
-        state = self.state
-        count = len(state.views)
-        dirty = sum(1 for view in state.views if _value(view, "dirty", False))
-        blocked = sum(1 for view in state.views if _value(view, "blocked", False))
-        bits = [f"{count} item" + ("" if count == 1 else "s")]
-        if dirty:
-            bits.append(f"{dirty} dirty")
-        if blocked:
-            bits.append(f"{blocked} blocked")
-        if state.show_all:
-            bits.append("all")
-        if state.query:
-            bits.append(f"/{state.query}")
+        if self.tab == "live":
+            state = self.live
+            count = len(state.views)
+            total = len(state.all_views)
+            working = sum(
+                1 for view in state.views
+                if _value(view, "status", "") == "working"
+            )
+            awaiting = sum(
+                1 for view in state.views
+                if _value(view, "status", "") in ("awaiting", "question", "approval")
+            )
+            dirty = sum(
+                1 for view in state.views
+                if (_value(view, "git", {}) or {}).get("dirty")
+            )
+            bits = ["live"]
+            if state.query:
+                bits.append(f"{count}/{total} sessions")
+            else:
+                bits.append(f"{count} session" + ("" if count == 1 else "s"))
+            if working:
+                bits.append(f"{working} working")
+            if awaiting:
+                bits.append(f"{awaiting} awaiting")
+            if dirty:
+                bits.append(f"{dirty} dirty")
+        else:
+            state = self.state
+            count = len(state.views)
+            dirty = sum(1 for view in state.views if _value(view, "dirty", False))
+            blocked = sum(1 for view in state.views if _value(view, "blocked", False))
+            bits = ["returns"]
+            bits.append(f"{count} item" + ("" if count == 1 else "s"))
+            if dirty:
+                bits.append(f"{dirty} dirty")
+            if blocked:
+                bits.append(f"{blocked} blocked")
+            if state.show_all:
+                bits.append("all")
+            if state.query:
+                bits.append(f"/{state.query}")
         summary = "  ·  ".join(bits)
         clock = f"updated {time.strftime('%H:%M:%S')}"
         title = self._paint("pase", BOLD)
@@ -1109,10 +1457,10 @@ class PaseTui:
         return self._paint("─" * budget, DIM)
 
     def _status(self, budget: int) -> str:
-        return truncate(f"pase: {self.state.message}", budget)
+        return truncate(f"pase: {self.active_state().message}", budget)
 
     def _footer(self, budget: int) -> str:
-        state = self.state
+        state = self.active_state()
         if state.editing_filter:
             cursor = "▏"
             label = "  /" + truncate_left(
@@ -1128,6 +1476,8 @@ class PaseTui:
             hints = RESUME_HINTS
         elif state.mode == "help":
             hints = HELP_HINTS
+        elif self.tab == "live":
+            hints = LIVE_HINTS
         else:
             hints = LIST_HINTS
         line = next((hint for hint in hints
@@ -1135,14 +1485,15 @@ class PaseTui:
         return truncate(line, budget)
 
     def _body(self, budget: int, body_h: int) -> list[str]:
-        if self.state.mode == "help":
+        state = self.active_state()
+        if state.mode == "help":
             return [truncate(line, budget) for line in HELP_LINES]
-        if self.state.mode in ("detail", "resume"):
+        if state.mode in ("detail", "resume"):
             return self._document_body(budget, body_h)
         return self._list_body(budget, body_h)
 
     def _list_body(self, budget: int, body_h: int) -> list[str]:
-        state = self.state
+        state = self.active_state()
         if not state.views:
             if state.query:
                 return [
@@ -1151,13 +1502,23 @@ class PaseTui:
                     "",
                     truncate("  esc clears the filter · q quits", budget),
                 ]
+            if self.tab == "live":
+                return [
+                    "",
+                    truncate("  No live sessions right now.", budget),
+                    "",
+                    truncate(
+                        "  start an agent · S syncs · Tab shows returns · q quits",
+                        budget,
+                    ),
+                ]
             return [
                 "",
                 truncate("  " + inbox.RETURN_EMPTY, budget),
                 "",
                 truncate(
                     "  `pase checkpoint '<next action>'` · a toggles --all · "
-                    "S syncs · q quits",
+                    "Tab shows live · S syncs · q quits",
                     budget,
                 ),
             ]
@@ -1176,10 +1537,11 @@ class PaseTui:
         if total > list_h:
             start = max(0, min(state.cursor - list_h // 2, total - list_h))
         lines: list[str] = []
+        render = render_live_row if self.tab == "live" else render_row
         for index in range(start, min(total, start + list_h)):
             view = state.views[index]
             try:
-                lines.append(render_row(
+                lines.append(render(
                     view, budget, selected=index == state.cursor,
                     color=self.color, index=index,
                 ))
@@ -1199,7 +1561,7 @@ class PaseTui:
         return lines
 
     def _document_body(self, budget: int, body_h: int) -> list[str]:
-        state = self.state
+        state = self.active_state()
         lines = self.document_lines()
         max_scroll = max(0, len(lines) - body_h)
         state.scroll = max(0, min(state.scroll, max_scroll))

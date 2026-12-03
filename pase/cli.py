@@ -34,16 +34,18 @@ def build_parser() -> argparse.ArgumentParser:
     common = _common()
     parser = argparse.ArgumentParser(
         prog="pase",
-        description="Pending Agent Session Evaluation: what unfinished agent "
-                    "work needs you, and why you started it.",
-        epilog="With no command, prints the return view (at most five checkpoints).",
+        description="Pending Agent Session Evaluation: an expanded reading layer "
+                    "over the live sessions `sessions-ls` (sl) shows.",
+        epilog="With no command, prints the live expanded list. Use `pase "
+               "returns` for the checkpoint return list.",
     )
     parser.add_argument("--no-sync", action="store_true",
                         help="skip the opportunistic sync before this command")
     parser.add_argument("--all", action="store_true",
-                        help="show every active item, including legacy sessions")
+                        help="compatibility: with no command, show the return "
+                             "view including legacy/analysis items")
     parser.add_argument("--json", action="store_true",
-                        help="print the return view (or --all view) as JSON")
+                        help="print the live expanded list as JSON")
     parser.add_argument("--version", action="version", version="pase 0.1.0")
     sub = parser.add_subparsers(dest="command", metavar="command")
 
@@ -62,7 +64,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--project", default=None,
                    help="project path (default: current directory)")
 
-    p = sub.add_parser("show", parents=[common], help="full snapshot and session refs")
+    p = sub.add_parser(
+        "returns", parents=[common],
+        help="the checkpoint return list (at most five items)",
+    )
+    p.add_argument("--all", action="store_true",
+                   help="every active item, including legacy/analysis items")
+    p.add_argument("--json", action="store_true",
+                   help="print the return list as JSON")
+
+    p = sub.add_parser(
+        "show", parents=[common],
+        help="full expansion for a live session or a work item",
+    )
     p.add_argument("id")
 
     p = sub.add_parser("resume", parents=[common],
@@ -129,7 +143,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--all", action="store_true",
                    help="include live sessions still working")
     p.add_argument("--save", action="store_true",
-                   help="store the snapshot on an analysis work item")
+                   help="compatibility: the brief is always cached (no work item)")
     p.add_argument("--json", action="store_true",
                    help="emit the report as JSON")
     p.add_argument("--timeout", type=float, default=None,
@@ -137,9 +151,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser(
         "tui", parents=[common],
-        help="interactive full-screen return view (requires a TTY)",
-        description="Interactive full-screen return view. Requires a terminal "
-                    "on stdin and stdout; the plain `pase` view stays scriptable.",
+        help="interactive full-screen live/returns view (requires a TTY)",
+        description="Interactive full-screen view. Opens on the live expanded "
+                    "list (like `sl`, with a preview pane); Tab/v switches to "
+                    "the checkpoint return list. Requires a terminal on stdin "
+                    "and stdout; the plain views stay scriptable.",
     )
     return parser
 
@@ -193,7 +209,12 @@ def main(argv: list[str] | None = None) -> int:
     raw, no_sync = _strip_global(raw)
     parser = build_parser()
     args = parser.parse_args(raw)
-    command = args.command or "inbox"
+    # `pase` (no command) is the live expanded list. Keep `pase --all` as a
+    # compatibility door to the old return list; the documented spelling is
+    # `pase returns --all`.
+    command = args.command or (
+        "returns_all" if getattr(args, "all", False) else "live"
+    )
 
     if command == "tui":
         from . import tui
@@ -235,8 +256,19 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        if command == "inbox":
-            show_all = bool(getattr(args, "all", False))
+        if command == "live":
+            views = live.build(conn, cfg)
+            if getattr(args, "json", False):
+                print(json.dumps(
+                    live.views_json(views), indent=2, ensure_ascii=False,
+                ))
+            else:
+                print(live.render(views))
+            return 0
+        if command in ("returns", "returns_all"):
+            show_all = bool(
+                getattr(args, "all", False) or command == "returns_all"
+            )
             if getattr(args, "json", False):
                 print(json.dumps(
                     inbox.views_json(conn, cfg, show_all=show_all),
@@ -248,8 +280,12 @@ def main(argv: list[str] | None = None) -> int:
         if command == "checkpoint":
             return _checkpoint(conn, cfg, args)
         if command == "show":
+            session = db.resolve_session(conn, args.id)
+            if session is not None:
+                print(live.render_session_show(conn, cfg, session))
+                return 0
             if db.resolve_item(conn, args.id) is None:
-                _warn(f"no such work item: {args.id}")
+                _warn(f"no such live session or work item: {args.id}")
                 return 1
             print(inbox.render_show(conn, args.id, cfg))
             return 0
@@ -637,12 +673,11 @@ def _analyze(conn, cfg, args) -> int:
             _warn(f"{session['key']}: analysis failed: {exc}")
             continue
 
-        saved_item = None
-        if args.save:
-            saved_item, note = live.save_snapshot(conn, session, snapshot)
-            if note:
-                _warn(f"{session['key']}: {note}")
-        payload = live.report_payload(session, snapshot, saved_item)
+        # Always cache the brief. ``--save`` is kept for compatibility; it no
+        # longer creates an analysis work item. A checkpoint snapshot is never
+        # touched: the live view prefers it over the cached brief.
+        live.cache_brief(conn, session, snapshot)
+        payload = live.report_payload(session, snapshot, cached=True)
         payloads.append(payload)
         if not args.json:
             print(live.render_result(payload))

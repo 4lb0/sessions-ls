@@ -13,7 +13,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 class SchemaError(RuntimeError):
@@ -140,6 +140,24 @@ CREATE TABLE IF NOT EXISTS events (
     UNIQUE (session_key, event_id)
 );
 CREATE INDEX IF NOT EXISTS events_session_idx ON events (session_key, id);
+
+-- v3: the live expanded view. One cached LLM brief per live session; a user
+-- checkpoint still wins for the next action. These rows never create work
+-- items and are not part of the return list.
+CREATE TABLE IF NOT EXISTS session_briefs (
+    session_key    TEXT PRIMARY KEY,
+    why_goal       TEXT NOT NULL DEFAULT '',
+    done           TEXT NOT NULL DEFAULT '',
+    decisions      TEXT NOT NULL DEFAULT '',
+    remaining      TEXT NOT NULL DEFAULT '',
+    next_action    TEXT NOT NULL DEFAULT '',
+    classification TEXT NOT NULL DEFAULT 'no_clear_next_step',
+    unclear        INTEGER NOT NULL DEFAULT 0,
+    source         TEXT NOT NULL DEFAULT 'llm',
+    upto_event_id  INTEGER NOT NULL DEFAULT 0,
+    git_json       TEXT,
+    updated_at     INTEGER NOT NULL
+);
 """
 
 
@@ -233,6 +251,8 @@ def _migrate(conn: sqlite3.Connection, version: int) -> None:
             "CREATE INDEX IF NOT EXISTS work_items_origin_idx "
             "ON work_items (origin, checkpoint_at DESC)"
         )
+    # v3 only adds ``session_briefs``; SCHEMA above creates it with
+    # IF NOT EXISTS, so no data migration is needed.
 
 
 def seed_prompt_templates(conn: sqlite3.Connection) -> None:
@@ -354,6 +374,70 @@ def latest_snapshot(conn: sqlite3.Connection, item_id: str) -> sqlite3.Row | Non
         "SELECT * FROM snapshots WHERE work_item_id=? ORDER BY id DESC LIMIT 1",
         (item_id,),
     ).fetchone()
+
+
+def latest_user_snapshot(
+    conn: sqlite3.Connection, item_id: str
+) -> sqlite3.Row | None:
+    """The most recent user checkpoint snapshot for an item, if any."""
+    return conn.execute(
+        "SELECT * FROM snapshots WHERE work_item_id=? AND source='user' "
+        "ORDER BY id DESC LIMIT 1",
+        (item_id,),
+    ).fetchone()
+
+
+def latest_event_id(conn: sqlite3.Connection, session_key: str) -> int:
+    row = conn.execute(
+        "SELECT MAX(id) AS m FROM events WHERE session_key=?", (session_key,)
+    ).fetchone()
+    return int(row["m"] or 0) if row is not None else 0
+
+
+def get_brief(
+    conn: sqlite3.Connection, session_key: str
+) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM session_briefs WHERE session_key=?", (session_key,)
+    ).fetchone()
+
+
+def save_brief(
+    conn: sqlite3.Connection,
+    session_key: str,
+    snapshot,
+    now_ts: int | None = None,
+) -> None:
+    """Upsert the cached LLM brief for one session. Never touches items."""
+    git = getattr(snapshot, "git", None) or {}
+    conn.execute(
+        "INSERT INTO session_briefs (session_key, why_goal, done, decisions, "
+        "remaining, next_action, classification, unclear, source, "
+        "upto_event_id, git_json, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(session_key) DO UPDATE SET "
+        "why_goal=excluded.why_goal, done=excluded.done, "
+        "decisions=excluded.decisions, remaining=excluded.remaining, "
+        "next_action=excluded.next_action, "
+        "classification=excluded.classification, unclear=excluded.unclear, "
+        "source=excluded.source, upto_event_id=excluded.upto_event_id, "
+        "git_json=excluded.git_json, updated_at=excluded.updated_at",
+        (
+            session_key,
+            snapshot.why_goal,
+            snapshot.done,
+            snapshot.decisions,
+            snapshot.remaining,
+            snapshot.next_action,
+            snapshot.classification,
+            int(bool(snapshot.unclear)),
+            snapshot.source,
+            int(snapshot.upto_event_id or 0),
+            json.dumps(git, ensure_ascii=False),
+            now_ts if now_ts is not None else now(),
+        ),
+    )
+    conn.commit()
 
 
 def item_sessions(conn: sqlite3.Connection, item_id: str) -> list[sqlite3.Row]:

@@ -286,6 +286,7 @@ class StateTest(unittest.TestCase):
 
     def test_q_is_typed_into_a_filter_but_ctrl_c_still_quits(self):
         app = tui.PaseTui(None, mock.Mock(color=False))
+        app.tab = "returns"
         app.state.start_filter()
         app.handle("q")
         self.assertEqual(app.state.query, "q")
@@ -295,6 +296,7 @@ class StateTest(unittest.TestCase):
 
     def test_enter_resumes_and_r_opens_detail(self):
         app = tui.PaseTui(None, mock.Mock(color=False))
+        app.tab = "returns"
         app.state.set_views([make_view()])
         with mock.patch("pase.tui.inbox.render_resume", return_value="R"), \
                 mock.patch("pase.tui.inbox.render_show", return_value="D"):
@@ -412,6 +414,7 @@ class RowTest(unittest.TestCase):
 class DrawTest(unittest.TestCase):
     def _app(self, views=None, width=100, height=24) -> tui.PaseTui:
         app = tui.PaseTui(None, mock.Mock(color=False, max_rows=5))
+        app.tab = "returns"  # this class covers the checkpoint return tab
         app.terminal = mock.Mock()
         app.state.set_views(views or [])
         self._size = (width, height)
@@ -700,12 +703,37 @@ class PtySmokeTest(PaseTest):
         cfg = pase_config.load_config()
         conn = db.open_db(path)
         try:
-            checkpoint.record(
+            item = checkpoint.record(
                 conn, cfg, "arreglar el mock de auth",
                 why="correr los tests del front",
                 done="vitest instalado", remaining="mock roto",
                 project_path=str(self.tmp), now_ts=1_700_000_000,
+            )["id"]
+            now = int(time.time())
+            conn.execute(
+                "INSERT INTO sessions (key, kind, session_id, work_item_id, "
+                "name, cwd, project, tmux_target, tmux_pane, status, confirmed, "
+                "transcript_kind, transcript_path, last_activity, last_seen, "
+                "detached, analyzed_upto, created_at, updated_at) "
+                "VALUES ('claude:pty-live', 'claude', 'pty-live', ?, "
+                "'pty live', ?, 'pty', 'dev:1.0', '%1', 'awaiting', 1, "
+                "'jsonl', ?, ?, ?, 0, 0, ?, ?)",
+                (item, str(self.tmp), str(self.tmp / "pty.jsonl"),
+                 now, now, now, now),
             )
+            events = [
+                ("u1", "user", "correr los tests del front"),
+                ("a1", "assistant", "Mock de auth arreglado y tests verdes."),
+                ("t1", "tool", "Bash: pytest -q"),
+            ]
+            for event_id, kind, text in events:
+                conn.execute(
+                    "INSERT INTO events (session_key, event_id, ts, kind, role, "
+                    "text, tool, created_at) VALUES "
+                    "('claude:pty-live', ?, ?, ?, ?, ?, NULL, ?)",
+                    (event_id, now, kind, kind, text, now),
+                )
+            conn.commit()
         finally:
             conn.close()
 
@@ -723,14 +751,28 @@ class PtySmokeTest(PaseTest):
             os.close(master)
             os.close(slave)
             self.skipTest("could not set the pty window size")
-        empty_ls = self.tmp / "pty-sessions-ls"
-        empty_ls.write_text("#!/usr/bin/env python3\nprint('[]')\n")
-        empty_ls.chmod(0o755)
+        fake_ls = self.tmp / "pty-sessions-ls"
+        payload = [{
+            "kind": "claude",
+            "session_id": "pty-live",
+            "status": "awaiting",
+            "name": "pty live",
+            "cwd": str(self.tmp),
+            "last_activity": int(time.time()),
+            "tmux": {"pane": "%1", "target": "dev:1.0"},
+            "transcript": {"kind": "jsonl",
+                           "path": str(self.tmp / "pty.jsonl")},
+        }]
+        fake_ls.write_text(
+            "#!/usr/bin/env python3\nimport json\nprint(json.dumps(%r))\n"
+            % payload
+        )
+        fake_ls.chmod(0o755)
         env = dict(os.environ)
         env.update({
             "PASE_DB": str(self.tmp / "pty-state.db"),
             "PASE_CONFIG": str(self.tmp / "missing.toml"),
-            "PASE_SESSIONS_LS": str(empty_ls),
+            "PASE_SESSIONS_LS": str(fake_ls),
             "PASE_NO_LLM": "1",
             "NO_COLOR": "1",
             "TERM": "xterm-256color",
@@ -745,7 +787,8 @@ class PtySmokeTest(PaseTest):
         os.close(slave)
         return master, proc
 
-    def _run_and_read(self, keys: bytes) -> tuple[int, str]:
+    def _run_and_read(self, keys: bytes,
+                      ready_marker: bytes = b"pase resume") -> tuple[int, str]:
         master, proc = self._spawn()
         output = b""
         try:
@@ -753,7 +796,7 @@ class PtySmokeTest(PaseTest):
                 master, proc, b"\x1b[?1049h", time.time() + 10
             )
             output += self._read_until(
-                master, proc, b"pase resume", time.time() + 10
+                master, proc, ready_marker, time.time() + 10
             )
             os.write(master, keys)
             output += self._read_until(
@@ -770,17 +813,46 @@ class PtySmokeTest(PaseTest):
             os.close(master)
         return code, output.decode("utf-8", "replace")
 
-    def test_pty_lists_previews_filters_resumes_and_quits(self):
-        code, text = self._run_and_read(b"j/fix\r\r\x1bq")
+    def _run_live_then_returns(self) -> tuple[int, str]:
+        """Read the live tab, Tab to returns (wait for the redraw), then quit."""
+        master, proc = self._spawn()
+        output = b""
+        try:
+            output += self._read_until(
+                master, proc, b"\x1b[?1049h", time.time() + 10
+            )
+            output += self._read_until(master, proc, b"why", time.time() + 10)
+            os.write(master, b"\t")
+            output += self._read_until(
+                master, proc, b"pase resume", time.time() + 10
+            )
+            os.write(master, b"q")
+            output += self._read_until(
+                master, proc, b"\x1b[?1049l", time.time() + 10
+            )
+            code = proc.wait(timeout=5)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            os.close(master)
+        return code, output.decode("utf-8", "replace")
+
+    def test_pty_live_preview_toggles_to_returns_and_quits(self):
+        code, text = self._run_live_then_returns()
         self.assertEqual(code, 0, text)
         self.assertIn("\x1b[?1049h", text)
         self.assertIn("\x1b[?1049l", text)
-        self.assertIn("pase resume", text)
+        # Live tab first: session row + expansion preview.
+        self.assertIn("claude:pty-live", text)
         self.assertIn("correr los tests del front", text)
+        self.assertIn("arreglar el mock de auth", text)
+        # Tab switches to the checkpoint return view.
+        self.assertIn("pase resume", text)
         self.assertNotIn("Traceback", text)
 
     def test_pty_ctrl_c_restores_the_alt_screen(self):
-        code, text = self._run_and_read(b"\x03")
+        code, text = self._run_and_read(b"\x03", ready_marker=b"live")
         self.assertEqual(code, 0, text)
         self.assertIn("\x1b[?1049l", text)
         self.assertNotIn("Traceback", text)
