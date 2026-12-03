@@ -1,15 +1,33 @@
 # PASE — Pending Agent Session Evaluation
 
 PASE answers one question: **what unfinished agent work needs me, and what was I
-trying to do?**
+trying to do?** It is a cache of intent, not a session monitor and not a task
+manager.
 
-It sits on top of [`sessions-ls`](../sessions-ls), which already knows which
-Claude Code and OpenCode sessions are alive in tmux panes. PASE keeps its own
-history, reads transcripts incrementally and read-only, and turns each session
-into a five-field continuity snapshot:
+PASE v2 is **checkpoint-first**. You write a checkpoint when you stop working:
+
+```bash
+pase checkpoint "arreglar el mock de auth" \
+  --why "correr los tests del front" \
+  --done "vitest instalado" --remaining "mock roto"
+```
+
+That deliberate checkpoint is the only thing that creates a work item. The
+default `pase` view is a short return list (at most five items) with the one
+next action, so coming back after hours or days costs one glance, not a
+transcript read.
+
+Sessions are evidence, never the source of an item. `pase sync` discovers
+Claude Code / OpenCode sessions and ingests transcript deltas so `resume` has
+real refs; it does not create items and does not call the model by default.
+Git is ground truth for done/dirty. The LLM remains available as optional
+polish (`pase sync --analyze`, `analyze_on_invocation`), never on the
+checkpoint path.
+
+The five-field snapshot is still what `show` and `resume` render:
 
 1. **Why & Goal** — original intent + objective
-2. **Done** — verified progress
+2. **Done** — verified progress (git, not the agent's claim)
 3. **Decisions** — non-obvious choices
 4. **Remaining** — unfinished or blocked work
 5. **Next action** — one concrete resume step
@@ -23,7 +41,8 @@ commits, or marks work done on its own.
 - Python 3.11+ (uses `tomllib`); standard library only, nothing to pip install.
 - `sessions-ls` (`PASE_SESSIONS_LS`, `PATH`, or `./sessions-ls` at the repo root).
 - Optional: a terminal for `pase tui`, `tmux` (for the jump command), `git`
-  (ground truth), Ollama or any OpenAI-compatible endpoint (for LLM snapshots).
+  (ground truth), Ollama or any OpenAI-compatible endpoint (for opt-in LLM
+  snapshots).
 
 ## Install
 
@@ -47,7 +66,11 @@ PASE_DB=/tmp/pase-dev.db python3 -m pase sync
 ## Commands
 
 ```
-pase                       # prioritized inbox (runs a fast sync first)
+pase checkpoint "<next action>" [--why TEXT] [--done TEXT] [--remaining TEXT]
+                                [--blocked] [--session REF] [--project PATH]
+pase                       # return view: at most five checkpointed items
+pase --all                 # every active item, including legacy sessions
+pase --json                # the same view as JSON
 pase show <id>             # full snapshot, sessions, live git state
 pase resume <id> [--copy]  # briefing + paste-ready continuation prompt
 pase done <id>
@@ -58,8 +81,8 @@ pase link <session> <id>
 pase unlink <session>
 pase merge <source> <target>
 pase split <id> <session>
-pase sync [--watch] [--interval N]
-pase tui                   # optional full-screen inbox (needs a TTY)
+pase sync [--analyze] [--watch] [--interval N]
+pase tui                   # optional full-screen return view (needs a TTY)
 ```
 
 Global `--no-sync` skips the opportunistic reconciliation that normally runs
@@ -67,7 +90,46 @@ before a command. `--copy` copies only the continuation prompt (`pbcopy`,
 `wl-copy`, `xclip`, or `xsel`; fails politely if none exists).
 
 Session references are `kind:session_id` (`claude:uuid`,
-`opencode:ses_...`). A bare session id works when unambiguous.
+`opencode:ses_...`). A bare session id works when unambiguous. If
+`sessions-ls` is unavailable, `checkpoint` degrades to cwd/project matching.
+
+### `checkpoint` semantics
+
+- The next action is required. It is the primary input; PASE never guesses it
+  from the agent's last message.
+- Attachment order: explicit `--session`; the session in `$TMUX_PANE` via
+  `sessions-ls` when it already owns an item; the most recent active
+  checkpointed item with the same project/cwd; otherwise a new item.
+- `--why` replaces Why & Goal. Without it the existing why is kept; a new item
+  infers the session's first user prompt, else is marked `[unclear]`.
+- `--done` / `--remaining` replace those fields; omitted fields keep the
+  previous values. `--blocked` marks the item as needing a decision (and is not
+  silently cleared by a later checkpoint).
+- Every checkpoint captures read-only git state (cwd, branch, dirty, diffstat)
+  and writes an append-only snapshot with `source = 'user'`. It never calls the
+  LLM.
+
+### Return view
+
+The default `pase` prints at most `[inbox] max_rows = 5` items with a user
+checkpoint, most recent first, then dirty, then activity. Each item is two
+compact lines:
+
+```
+w_ab12cd  all1*   2h  ●  why: correr los tests del front
+                         next: arreglar el mock de auth y volver a correr vitest
+```
+
+Badges (`[blocked]`, `[unclear]`, `[legacy]`, `[stale]`) appear only when true;
+`*` marks a dirty repo. With no checkpoints it prints exactly:
+
+```
+No checkpoints yet. Run `pase checkpoint '<next action>'` when you stop working.
+```
+
+It never falls back to session-created items. `pase --all` shows every active
+item (legacy ones carry `[legacy]`); `pase --json` emits the same two views as
+structured JSON.
 
 ### Semantics worth knowing
 
@@ -75,23 +137,51 @@ Session references are `kind:session_id` (`claude:uuid`,
   **`note <id> --why "..."`** replaces the Why & Goal shown for the item (stored
   on the work item, so it survives later analyses). Both can be combined.
 - **`unlink <session>`** detaches the session (`work_item_id = NULL`). It
-  disappears from the inbox until `link`ed to another item. It is not deleted.
+  disappears from the return view until `link`ed to another item.
 - **`merge`** moves sessions, snapshots and queued work into the target and sets
   the source's `merged_into`; the source is hidden but kept.
 - **`split`** requires at least two sessions on the item and creates a new item
   from one session.
 - **`done`/`dismiss`/`snooze`** are user actions and are the only way work leaves
-  the inbox. The model can suggest `likely_complete`; it can never mark done.
-- **One work item per new session** for the MVP. Use `link`, `merge` and `split`
-  to correct grouping; automatic LLM grouping is deferred.
+  the return view. The model can suggest `likely_complete`; it can never mark
+  done.
+- **Only a checkpoint creates an item** under the v2 defaults. Use `link`,
+  `merge` and `split` to correct grouping; automatic LLM grouping is deferred.
 
-## Interactive inbox (`pase tui`)
+## Interactive return view (`pase tui`)
 
-`pase` without a command is, and remains, the scriptable plain-text inbox.
-`pase tui` is an optional full-screen browser for the same data. It requires a
-terminal on stdin and stdout; otherwise it prints a clear message and exits 2.
-Unlike the other commands it does **not** run the opportunistic sync on entry,
-so it opens instantly — press `S` when you want a fresh deterministic pass.
+`pase tui` is a full-screen browser for the same short list, styled like
+`sessions-ls`: alternate screen, raw mode, hidden cursor, a header with counts
+and a clock, a dim rule, one-line rows, a preview pane for the selected item,
+and a footer of hints. It requires a terminal on stdin and stdout; otherwise it
+prints a clear message and exits 2. It does **not** run the opportunistic sync
+on entry, so it opens instantly — press `S` for a deterministic pass.
+
+The layout is:
+
+```
+pase   3 items · 1 dirty · 1 blocked                  updated 12:03:04
+────────────────────────────────────────────────────────────────────
+ 1 ❯ ● w_ab12cd  all1    correr los tests del front       2h  [blocked]
+ 2   ● w_cd34ef  pase    …
+────────────────────────────────────────────────────────────────────
+  w_ab12cd  all1  [blocked]
+  why     correr los tests del front
+  done    vitest instalado
+  git     main · 2 changed
+  remain  mock roto
+  next    arreglar el mock de auth
+  sess    claude:abc awaiting dev:1.0
+  resume  pase resume w_ab12cd
+────────────────────────────────────────────────────────────────────
+  ↑↓/jk move   ⏎ resume   r detail   c copy   / filter   1-0   a all …
+```
+
+Glyphs: `●` active with a next action, `!` blocked/needs a decision, `○` stale
+(>3 days since the checkpoint), `?` no checkpoint/legacy, `✓` done (only in an
+explicit closed-item view). Narrow terminals drop badge/age columns first and
+then the preview; rows never wrap and the last terminal column is never written.
+With `NO_COLOR` there is no ANSI colour and `>` marks the selection.
 
 The TUI is read-only with respect to work-item state: `done`, `dismiss` and
 `snooze` stay in the plain CLI. It can copy the continuation prompt and run a
@@ -102,28 +192,28 @@ deterministic `sync` (never the LLM).
 | `↑`/`↓`, `j`/`k` | move the cursor |
 | `g` / `G` | first / last item |
 | `1`-`9`, `0` | jump to the first ten visible rows |
-| `/` | filter: terms are ANDed and matched against id, project, Why & Goal, next action, classification and status; accents and case are ignored (`Enter` applies, `Esc` cancels, `⌫` erases, `Ctrl-U` clears) |
-| `Enter` | open the full `show` view (snapshot, sessions, live git) |
-| `r` | open the resume briefing |
+| `/` | filter: terms are ANDed and matched against id, project, why, next action and status; accents and case are ignored (`Enter` applies, `Esc` cancels, `⌫` erases, `Ctrl-U` clears) |
+| `Enter` | open the resume briefing (cached) |
+| `r` | open the full detail view (snapshot, sessions, live git) |
 | `c` | copy the continuation prompt (`pbcopy`/`wl-copy`/`xclip`/`xsel`) |
-| `R` | re-read the database (and live git in detail/resume) |
+| `a` | toggle `--all` (legacy items included) |
+| `R` | re-read the database and git |
 | `S` | run `sync` with `analyze=False`, then refresh, showing a status line |
 | `?` | help overlay (`Esc`/`Enter` closes) |
 | `q` / `Esc` | quit (from the list) |
 
 In detail and resume views, `↑`/`↓` scroll one line, `PgUp`/`PgDn` scroll a
-page, `g`/`G` jump to the top/bottom, `c` copies, `r` switches detail → resume,
-and `Esc`/`Backspace` returns to the list; `q` still quits. Long document lines
-wrap at the terminal width. `render_show` runs live git once when the view opens
-and is cached until `R`, so moving around never shells out to git.
+page, `g`/`G` jump to the top/bottom, `c` copies, `r` switches between detail
+and resume, and `Esc`/`Backspace` returns to the list; `q` still quits. Long
+document lines wrap at the terminal width. The preview and detail/resume
+documents render once and are cached until `R`, so moving around never shells
+out to git.
 
 The screen enters the alternate buffer, hides the cursor and restores both on
 every exit path (normal quit, `Ctrl-C`, exception, `SIGINT`/`SIGTERM`). Rows
 never wrap or write the last terminal column, wide CJK glyphs count as two
-cells, and narrow terminals drop the age/classification columns before
-truncating the goal. With `NO_COLOR` (or a non-color stdout) there is no ANSI
-color and `>` marks the selection. A broken item or render is reported in the
-status line; it never takes the TUI down.
+cells, and narrow terminals degrade as described above. A broken item or render
+is reported in the status line; it never takes the TUI down.
 
 ## How sync works
 
@@ -133,28 +223,28 @@ status line; it never takes the TUI down.
 2. Runs `sessions-ls --json` (subprocess, 20s timeout) and parses the extended
    contract: `kind`, `session_id`, `status`, `cwd`, `last_activity`, `tmux`,
    `confirmed`, `transcript`.
-3. Upserts sessions. New sessions get a short stable work item id (`w_ab12cd`).
-   The transcript handle, cwd, project, pane target, status and `confirmed`
-   flag are stored on the session row.
+3. Upserts sessions. Under the v2 defaults a new session has **no work item**
+   (`auto_items = false`); the transcript handle, cwd, project, pane target,
+   status and `confirmed` flag are stored on the session row. Set
+   `[sync] auto_items = true` only for the legacy session-created behaviour.
 4. Ingests only new transcript bytes/rows (see below). Events are deduped by
    `(session_key, event_id)`, so truncation rescans are safe.
-5. Detects triggers:
+5. Detects triggers for sessions that are already attached to an open item:
    - status became `awaiting` (also `question`/`approval`, which are blocked),
    - or the session is still awaiting and new events arrived after the last
      analysis (`analyzed_upto`).
    A session that resumed (`awaiting → working`) is no longer abandoned; when it
-   returns to awaiting the new delta is analyzed.
-6. Enqueues analysis when a session becomes awaiting/blocked or gains new
-   events, and writes a deterministic snapshot for **any** session with events
-   (not only awaiting ones), so a working session that later goes detached never
-   turns into a blank inbox row. Snapshots belong to the work item: Why & Goal
-   comes from its earliest session (or `note --why`), Remaining/Next action from
+   returns to awaiting the new delta is analyzed. On the checkpoint path there
+   is nothing to analyze, so this work is skipped.
+6. Opt-in only: with `--analyze` (or `auto_analyze = true`) enqueues analysis
+   and writes deterministic snapshots for attached sessions. The model is never
+   called by the default `pase sync`, the fast pre-command sync, or by
+   `checkpoint`. Snapshots belong to the work item: Why & Goal comes from its
+   earliest session (or `note --why`/the checkpoint), Remaining/Next action from
    the most recently active session, and the LLM prompt carries a bounded digest
-   of every session in the item. The LLM is only called by explicit `pase sync`
-   (or `analyze_on_invocation = true`), never by the fast pre-command sync.
+   of every session in the item.
 7. Sessions missing from `sessions-ls` are **kept** and marked `detached` with
-   their last status and `last_seen`. They still appear in the inbox. `sync`
-   never deletes tracked sessions.
+   their last status and `last_seen`. `sync` never deletes tracked sessions.
 
 Per-session read failures are recorded in `sessions.issue`, warned to stderr and
 skipped; one broken adapter never aborts a sync. Interrupted/failed analyses
@@ -207,18 +297,21 @@ and are opened read-only.
 Raw payloads, tool results, file contents, grep dumps, base64 and ANSI are never
 stored as events and never reach the model.
 
-## Snapshots and the inbox
+## Storage, snapshots and the return view
 
 Storage is SQLite without an ORM: `work_items`, append-only `snapshots`,
 `sessions`, `session_cursors`, `analysis_queue`, `user_actions`,
 `prompt_templates`, plus an `events` table for dedupe/digest input. The schema
-version lives in `meta`; init is idempotent.
+version lives in `meta`; init is idempotent. Schema v2 adds `origin`, `cwd`,
+`project`, `checkpoint_at` and `blocked` to `work_items`; an existing v1 DB is
+migrated in place and its items keep `origin='session'` (legacy).
 
-If no model is configured, unavailable, slow, or returns garbage, PASE still
-works: a deterministic snapshot is built from the item's first user prompt (Why
-& Goal), the latest prompt (Remaining) and a resume hint (Next action). It is
-shown with `[unanalyzed]`; a snapshot whose motivation could not be inferred
-carries a visible `[unclear]` marker in the inbox, `show` and `resume`. The six
+A checkpoint always writes a snapshot with `source='user'`; it is never
+overwritten by the model. If opt-in analysis is enabled and no model is
+configured, unavailable, slow, or returns garbage, PASE still works: a
+deterministic snapshot is built from the item's first user prompt (Why & Goal),
+the latest prompt (Remaining) and a resume hint (Next action). A snapshot whose
+motivation could not be inferred carries a visible `[unclear]` marker. The six
 classifications are `awaiting_validation`, `incomplete`, `needs_decision`,
 `exploratory`, `no_clear_next_step`, `likely_complete`.
 
@@ -227,13 +320,12 @@ Placeholder model output is rejected rather than stored: bare affirmatives
 progress`, field-name echoes) become empty, and ANSI/C0 control characters are
 stripped from every value.
 
-Inbox exclusions: `done`, `dismissed`, items inside their snooze window, and by
-default items whose live sessions are all still `working` (config
-`hide_working`). An item with no snapshot is only shown when a session is
-actually awaiting/blocked, so a blank row can never be rendered. Order:
-incomplete/needs_decision → awaiting_validation → exploratory →
-no_clear_next_step → likely_complete; dirty git ranks above clean; then most
-recent activity.
+Return-view exclusions: `done`, `dismissed`, items inside their snooze window,
+and by default items whose live sessions are all still `working` (config
+`hide_working`) unless the item is blocked. Legacy items are hidden unless
+`--all`. Order: most recent user checkpoint first, then dirty git, then most
+recent activity. An item with no snapshot is only shown when a session is
+actually awaiting/blocked, so a blank row can never be rendered.
 
 The state directory is created `0700` and the SQLite file `0600`, independent
 of the process umask (existing shared parents such as `/tmp` are left alone).
@@ -241,9 +333,10 @@ Work item ids resolve by exact id or unique prefix only; an ambiguous prefix or
 an arbitrary substring is an error, so `done`/`dismiss`/`snooze`/`merge`/
 `note`/`split` never act on the wrong item.
 
-`resume` prints Why & Goal, status + classification, Done, Decisions, Remaining,
-Next action, session refs (key, transcript path, `tmux switch-client -t …`) and a
-plain continuation prompt. It never launches anything.
+`resume` prints Why & Goal, status + classification, verified git/done,
+Decisions, Remaining, Next action, session refs (key, transcript path,
+`tmux switch-client -t …`) and a plain continuation prompt. It works for a
+checkpoint with no session attached. It never launches anything.
 
 ## Local LLM (Ollama)
 
@@ -308,8 +401,9 @@ Environment overrides (win over the file): `PASE_LLM_BASE_URL`,
 `PASE_LLM_RETRY_SECONDS`, `PASE_LLM_MAX_ATTEMPTS`, `PASE_MAX_DIGEST_CHARS`,
 `PASE_DB`, `PASE_CONFIG`, `PASE_SESSIONS_LS`,
 `PASE_CLAUDE_DIR`, `PASE_OPENCODE_DB`, `PASE_WATCH_INTERVAL`,
-`PASE_HIDE_WORKING`, `PASE_SYNC_ANALYZE`. `NO_COLOR` is respected (output is
-plain text).
+`PASE_HIDE_WORKING`, `PASE_ONLY_CHECKPOINTED`, `PASE_MAX_ROWS`,
+`PASE_SYNC_AUTO_ITEMS`, `PASE_SYNC_AUTO_ANALYZE`, `PASE_SYNC_ANALYZE`.
+`NO_COLOR` is respected (output is plain text).
 
 ## Scheduling (shipped, not installed)
 
@@ -331,8 +425,10 @@ safe to overlap thanks to the lock (a second run exits immediately).
   are marked unavailable rather than parsed.
 - No subagent transcript stitching: a subagent's transcript is not merged into
   its parent.
-- One work item per session on first sight; grouping is manual (`link`, `merge`,
-  `split`). No automatic semantic grouping in the MVP.
+- Only a deliberate checkpoint creates an item under the default config. Grouping
+  is manual (`link`, `merge`, `split`); automatic semantic grouping is deferred.
+- Legacy items created by the old session auto-flow stay in the DB, hidden until
+  `pase --all` (or a checkpoint promotes one to `origin='checkpoint'`).
 - No web UI, notifications, agent orchestration, or autonomous execution.
 - Git state is a read-only snapshot (branch, short status, diffstat); full diffs
   never enter prompts.
@@ -340,9 +436,9 @@ safe to overlap thanks to the lock (a second run exits immediately).
 ### Deliberately deferred (not in this pass)
 
 Documented, not implemented: LLM-proposed work-item association/proposals in
-the inbox (SPEC §13.6), configurable inbox weights, divergent `ahead/behind`
-ranking, git-state-shift-triggered analysis, full subagent transcript stitching,
-and automatic LLM grouping / `tool review`.
+the return view (SPEC §13.6), configurable inbox weights, divergent
+`ahead/behind` ranking, git-state-shift-triggered analysis, full subagent
+transcript stitching, and automatic LLM grouping / `tool review`.
 
 ## Tests
 
@@ -368,7 +464,9 @@ Manual runs should always use a temporary state DB:
 
 ```bash
 PASE_DB=$(mktemp) python3 -m pase --help
-PASE_DB=/tmp/pase-dev.db python3 -m pase sync
+PASE_DB=/tmp/pase-dev.db python3 -m pase checkpoint "next action" --why "why"
+PASE_DB=/tmp/pase-dev.db python3 -m pase
+PASE_DB=/tmp/pase-dev.db python3 -m pase sync --analyze
 ```
 
 ### Future: respect tlock

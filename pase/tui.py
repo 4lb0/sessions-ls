@@ -1,12 +1,14 @@
-"""Optional interactive, full-screen inbox for PASE.
+"""Optional interactive, full-screen return view for PASE.
 
-The plain CLI remains the scriptable interface; this module is imported only by
-``pase tui``.  It is deliberately standard-library only: ``termios``/``tty`` for
-raw mode, ``select`` for key input and a small ANSI renderer (no curses).
+The visual language deliberately mirrors ``sessions-ls``: alternate screen, raw
+mode, hidden cursor, a header with live counts and a clock, a dim rule, one-line
+rows with a hotkey and glyph, a dim rule, a preview pane for the selected item,
+and a footer of hints. Narrow terminals drop the badge/age columns and then the
+preview; rows never wrap and the last column is never written.
 
-The TUI is read-only with respect to work-item state.  It can copy the
-continuation prompt and run a deterministic ``sync`` (no LLM) on explicit
-request; ``done``/``dismiss``/``snooze`` stay in the CLI.
+The TUI is read-only with respect to work-item state. It can copy the
+continuation prompt and run a deterministic ``sync`` (never the LLM) on explicit
+request; ``done``/``dismiss``/``snooze`` stay in the plain CLI.
 """
 
 from __future__ import annotations
@@ -26,14 +28,14 @@ from . import db, inbox, sync
 
 MIN_WIDTH = 40
 MIN_HEIGHT = 10
-ROW_HEIGHT = 2
+HOTKEYS = "1234567890"
 
 TTY_MESSAGE = (
     "tui requires an interactive terminal (stdin and stdout must be a TTY); "
-    "run `pase` for the plain inbox"
+    "run `pase` for the plain return view"
 )
 
-# ANSI building blocks.  Color is optional and applied sparingly.
+# ANSI building blocks.
 ALT_ON = "\x1b[?1049h"
 ALT_OFF = "\x1b[?1049l"
 CURSOR_HIDE = "\x1b[?25l"
@@ -49,19 +51,28 @@ DIM = "\x1b[2m"
 REVERSE = "\x1b[7m"
 RESET = "\x1b[0m"
 
-ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
-
-CLASS_BADGES = {
-    "awaiting_validation": "[validate]",
-    "incomplete": "[incomplete]",
-    "needs_decision": "[decision]",
-    "exploratory": "[explore]",
-    "no_clear_next_step": "[next?]",
-    "likely_complete": "[likely done]",
+STATUS_COLORS = {
+    "working": "\x1b[32m",
+    "awaiting": "\x1b[33m",
+    "question": "\x1b[36m",
+    "approval": "\x1b[1;31m",
+    "unknown": "\x1b[2m",
+    # PASE glyph semantics.
+    "active": "\x1b[32m",
+    "blocked": "\x1b[1;31m",
+    "stale": "\x1b[2m",
+    "legacy": "\x1b[2m",
+    "done": "\x1b[32m",
+}
+BADGE_COLORS = {
+    "[blocked]": "\x1b[1;31m",
+    "[unclear]": "\x1b[33m",
+    "[legacy]": "\x1b[2m",
+    "[stale]": "\x1b[2m",
 }
 
-# Escape sequences mapped to logical keys.  Order matters only in that longer
-# sequences must not be shadowed by shorter ones; none are prefixes here.
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
 SEQUENCES = {
     "[A": "up",
     "[B": "down",
@@ -155,10 +166,7 @@ def pad(text: str, width: int) -> str:
 
 
 def wrap_text(text: str, width: int) -> list[str]:
-    """Hard-wrap *text* to *width* cells, keeping wide glyphs intact.
-
-    Used for the scrollable detail/resume documents (inbox rows never wrap).
-    """
+    """Hard-wrap *text* to *width* cells, keeping wide glyphs intact."""
     width = max(1, width)
     if not text:
         return [""]
@@ -208,7 +216,9 @@ def view_search_text(view: dict) -> str:
         str(_value(view, "project", "")),
         str(_value(view, "why", "")),
         str(_value(view, "next_action", "")),
+        str(_value(view, "remaining", "")),
         str(_value(view, "classification", "")),
+        " ".join(str(badge).strip("[]") for badge in _value(view, "badges", []) or []),
         " ".join(str(status) for status in statuses),
     ]))
 
@@ -227,86 +237,168 @@ def filter_views(views: list[dict], query: str) -> list[dict]:
     return [view for view in views if view_matches(view, query)]
 
 
-def badge_text(view: dict) -> str:
-    if _value(view, "unanalyzed", False):
-        badge = "[unanalyzed]"
-    else:
-        classification = str(_value(view, "classification", "") or "")
-        badge = CLASS_BADGES.get(classification, f"[{classification}]"
-                                if classification else "")
+def view_badges(view: dict) -> list[str]:
+    badges = _value(view, "badges", None)
+    if badges is not None:
+        return list(badges)
+    result: list[str] = []
+    if _value(view, "blocked", False):
+        result.append("[blocked]")
     if _value(view, "unclear", False):
-        badge = f"{badge} [unclear]" if badge else "[unclear]"
-    return badge
+        result.append("[unclear]")
+    if _value(view, "legacy", False):
+        result.append("[legacy]")
+    if _value(view, "stale", False):
+        result.append("[stale]")
+    return result
+
+
+def view_glyph(view: dict) -> tuple[str, str]:
+    glyph = _value(view, "glyph", None)
+    kind = _value(view, "glyph_kind", None)
+    if glyph:
+        return str(glyph), str(kind or "active")
+    if _value(view, "blocked", False):
+        return "!", "blocked"
+    if not _value(view, "checkpoint_at", 0):
+        return "?", "legacy"
+    if _value(view, "stale", False):
+        return "○", "stale"
+    return "●", "active"
+
+
+def _paint(text: str, code: str, color: bool) -> str:
+    return f"{code}{text}{RESET}" if color else text
 
 
 # ---------------------------------------------------------------------------
-# one inbox row (two physical lines: identity + goal/next)
+# one line per item
 # ---------------------------------------------------------------------------
 
 def render_row(view: dict, width: int, selected: bool = False,
-               color: bool = False, now: float | None = None) -> list[str]:
-    """Render one work item as two non-wrapping, width-aware lines.
-
-    Columns are dropped before the goal is over-truncated: classification and
-    age disappear first on narrow terminals, then the project shrinks, then the
-    next action, and only then the Why & Goal.  The last terminal column is
-    never used (``width - 1``), which keeps full-width rows from wrapping.
-    """
+               color: bool = False, now: float | None = None,
+               index: int = 0) -> str:
+    """Render one item as a single, non-wrapping, width-aware line."""
     budget = max(1, int(width) - 1)
     now = time.time() if now is None else now
     item = _value(view, "item", {}) or {}
-    item_id = str(_value(item, "id", ""))
+    item_id = str(_value(item, "id", "")) or "?"
     project = one_line(str(_value(view, "project", "") or "")) or "-"
-
-    last_activity = _value(view, "last_activity", None)
-    if last_activity:
-        age = inbox.human_age(last_activity, now)
-    else:
-        age = str(_value(view, "age", "?") or "?")
-    badge = badge_text(view)
+    why = one_line(str(_value(view, "why", "") or ""))
+    glyph, glyph_kind = view_glyph(view)
+    badges = view_badges(view)
+    age = str(_value(view, "age", "") or "")
+    hot = HOTKEYS[index] if 0 <= index < len(HOTKEYS) else " "
+    mark = ("❯" if color else ">") if selected else " "
 
     show_age = budget >= 56
-    show_badge = budget >= 44
+    show_badges = budget >= 72
+    tail_plain = ""
+    if show_age and age:
+        tail_plain += f"  {age:>4}"
+    if show_badges and badges:
+        tail_plain += "  " + " ".join(badges)
 
-    marker = ">" if selected else " "
-    head = f"{marker} {pad(truncate(item_id, 8), 8)}"
-    tail = ""
-    if show_age:
-        tail += f"  {age:>4}"
-    if show_badge and badge:
-        tail += f"  {badge}"
-
-    room = budget - cell_width(head) - 2 - cell_width(tail)
-    if room < 6:
-        # Not enough for both a project and the metadata: keep the identity.
-        tail = ""
-        room = budget - cell_width(head) - 2
-    project_w = max(0, room)
+    prefix_plain = f" {hot} {mark} {glyph} {pad(truncate(item_id, 8), 8)}  "
+    room = budget - cell_width(prefix_plain) - cell_width(tail_plain) - 1
+    if room < 12:
+        tail_plain = ""
+        room = budget - cell_width(prefix_plain) - 1
+    project_w = 0
+    if room >= 28:
+        project_w = min(16, max(6, room // 3))
+    why_w = max(0, room - (project_w + 2 if project_w else 0))
+    body = ""
     if project_w:
-        head += "  " + pad(truncate(project, project_w), project_w)
-    head += tail
-    head = truncate(head, budget).rstrip()
+        body += pad(truncate(project, project_w), project_w) + "  "
+    body += truncate(why or "(unclear)", why_w)
 
-    why = one_line(str(_value(view, "why", "") or "")) or "(no goal captured yet)"
-    next_action = one_line(str(_value(view, "next_action", "") or ""))
-    if next_action and budget >= 64:
-        next_w = max(12, min(34, budget // 3))
-        why_w = budget - next_w - 7  # indent + "  →  "
-        if why_w >= 20:
-            detail = (
-                "  " + pad(truncate(why, why_w), why_w)
-                + "  →  " + truncate(next_action, next_w)
-            )
-        else:
-            detail = "  " + truncate(why, budget - 2)
-    else:
-        detail = "  " + truncate(why, budget - 2)
-    detail = truncate(detail, budget).rstrip()
-
-    lines = [head, detail]
+    line = prefix_plain + body + tail_plain
+    line = truncate(line, budget).rstrip()
     if color and selected:
-        lines = [REVERSE + pad(line, budget) + RESET for line in lines]
-    return lines
+        # Inverse over the whole padded row, so no stale background survives.
+        return REVERSE + pad(strip_ansi(line), budget) + RESET
+    if color:
+        coloured_prefix = (
+            f" {hot} {mark} {_paint(glyph, STATUS_COLORS.get(glyph_kind, DIM), True)}"
+            f" {pad(truncate(item_id, 8), 8)}  "
+        )
+        coloured_tail = ""
+        if show_age and age:
+            coloured_tail += f"  {age:>4}"
+        if show_badges and badges:
+            coloured_badges = "  ".join(
+                _paint(badge, BADGE_COLORS.get(badge, DIM), True)
+                for badge in badges
+            )
+            coloured_tail += "  " + coloured_badges
+        line = coloured_prefix + body + coloured_tail
+        line = line.rstrip()
+    return line
+
+
+def render_preview(view: dict | None, width: int, color: bool = False,
+                   max_lines: int = 10) -> list[str]:
+    """The panel under the list: why, verified state, next action, resume."""
+    budget = max(1, int(width) - 1)
+    if view is None:
+        return []
+    item = _value(view, "item", {}) or {}
+    item_id = str(_value(item, "id", "")) or "?"
+    project = one_line(str(_value(view, "project", "") or "")) or "-"
+    badges = view_badges(view)
+    lines: list[str] = []
+
+    title = f"  {item_id}  {project}"
+    if badges:
+        title += "  " + " ".join(badges)
+    lines.append(_paint(truncate(title, budget), BOLD, color))
+
+    def field(label: str, value: str) -> None:
+        text = one_line(value)
+        lines.append(
+            _paint(f"  {label:<7}", DIM, color) + truncate(text, max(1, budget - 9))
+        )
+
+    why = one_line(str(_value(view, "why", "") or ""))
+    field("why", why or "(unclear — add --why)")
+    field("done", one_line(str(_value(view, "done", "") or "")) or
+          "(no verified progress)")
+    git = _value(view, "git", {}) or {}
+    branch = _value(git, "branch", "") or "(detached)"
+    if _value(git, "available", False):
+        git_line = str(branch)
+        if _value(git, "dirty", False):
+            changed = len((_value(git, "status_short", "") or "").splitlines())
+            git_line += f" · {changed} changed"
+        if _value(git, "ahead", 0):
+            git_line += f" · ↑{_value(git, 'ahead')}"
+        if _value(git, "behind", 0):
+            git_line += f" · ↓{_value(git, 'behind')}"
+    else:
+        git_line = "no git repo" + (
+            f" ({_value(git, 'reason')})" if _value(git, "reason") else ""
+        )
+    field("git", git_line)
+    field("remain", one_line(str(_value(view, "remaining", "") or "")) or "(unknown)")
+    next_action = one_line(str(_value(view, "next_action", "") or ""))
+    prefix = _paint("  next   ", (BOLD if color else DIM), color)
+    lines.append(prefix + truncate(next_action or "(no next action)",
+                                   max(1, budget - 9)))
+
+    sessions = _value(view, "sessions", []) or []
+    if sessions:
+        rendered = []
+        for session in sessions[:3]:
+            key = str(_value(session, "key", ""))
+            status = str(_value(session, "status", "") or "unknown")
+            target = str(_value(session, "tmux_target", "") or "")
+            rendered.append(" ".join(bit for bit in (key, status, target) if bit))
+        field("sess", " · ".join(rendered))
+    else:
+        field("sess", "(checkpoint only — no session attached)")
+    field("resume", f"pase resume {item_id}")
+    return lines[:max_lines]
 
 
 # ---------------------------------------------------------------------------
@@ -330,8 +422,6 @@ def parse_keys(data: str) -> list[str]:
                 keys.append(matched[1])
                 i += 1 + len(matched[0])
             elif rest.startswith("["):
-                # Unknown CSI (shift-tab, focus, bracketed paste…): consume the
-                # whole sequence so its bytes are not mistaken for keys.
                 end = i + 2
                 while end < len(data) and not ("@" <= data[end] <= "~"):
                     end += 1
@@ -361,8 +451,7 @@ def parse_keys(data: str) -> list[str]:
 
 
 def read_keys(fd: int, timeout: float) -> list[str]:
-    """Read and decode available keys.  A lone ESC waits briefly for the rest
-    of a split escape sequence."""
+    """Read and decode available keys. A lone ESC waits for a split sequence."""
     try:
         ready, _, _ = select.select([fd], [], [], timeout)
     except (OSError, ValueError):
@@ -400,7 +489,7 @@ def _view_id(view: dict | None) -> str:
 
 
 class TuiState:
-    """Selection, filter and document cache for the TUI."""
+    """Selection, filter and preview/document cache for the TUI."""
 
     def __init__(self) -> None:
         self.all_views: list[dict] = []
@@ -412,7 +501,9 @@ class TuiState:
         self.message = ""
         self.editing_filter = False
         self.filter_before = ""
+        self.show_all = False
         self.detail_cache: dict[tuple[str, str], str] = {}
+        self.preview_cache: dict[tuple[str, int], list[str]] = {}
 
     # -- selection -----------------------------------------------------
     def selected_view(self) -> dict | None:
@@ -484,25 +575,47 @@ class TuiState:
     def refresh(self, conn, cfg, now: float | None = None) -> bool:
         keep = self.selected_id()
         try:
+            limit = None if self.show_all else int(
+                getattr(cfg, "max_rows", 5) or 0
+            )
             views = inbox.list_views(
-                conn, cfg, time.time() if now is None else now
+                conn, cfg, time.time() if now is None else now,
+                show_all=self.show_all, limit=limit,
             )
         except Exception as exc:  # a bad row must not kill the screen
             self.message = f"refresh failed: {exc}"
             return False
         self.all_views = views
         self._apply(self.query, keep)
+        self.clear_cache()
         return True
+
+    def toggle_all(self) -> None:
+        self.show_all = not self.show_all
 
     def clear_cache(self) -> None:
         self.detail_cache.clear()
+        self.preview_cache.clear()
+
+    def preview(self, view: dict | None, width: int, color: bool,
+                max_lines: int) -> list[str]:
+        """Cached preview lines; never runs live git on a keypress."""
+        item_id = _view_id(view)
+        if not item_id:
+            return []
+        key = (item_id, width)
+        if key not in self.preview_cache:
+            self.preview_cache[key] = render_preview(
+                view, width, color=color, max_lines=10
+            )
+        return self.preview_cache[key][:max_lines]
 
     # -- detail / resume ----------------------------------------------
     def document(self, conn, cfg, item_id: str, kind: str) -> str:
         """Cached ``render_show``/``render_resume`` text.
 
         Live git is collected once when the view is opened (or after R), never
-        on every keypress.  A render failure is cached as text and surfaced in
+        on every keypress. A render failure is cached as text and surfaced in
         the status line, so the TUI keeps running.
         """
         key = (kind, item_id)
@@ -621,7 +734,6 @@ class Terminal:
             sys.stdout.write(text)
             sys.stdout.flush()
         except (OSError, ValueError):
-            # The terminal went away; leave() still gets a chance to restore.
             pass
 
     def leave(self) -> None:
@@ -641,41 +753,42 @@ class Terminal:
 # ---------------------------------------------------------------------------
 
 LIST_HINTS = (
-    "↑↓/jk move  ⏎ open  r resume  c copy  / filter  g/G  R refresh  "
-    "S sync  ? help  q quit",
-    "↑↓ move  ⏎ open  r resume  c copy  / filter  R refresh  S sync  "
-    "? help  q quit",
-    "↑↓  ⏎ open  r resume  c copy  / filter  R sync  ?  q quit",
-    "↑↓  ⏎  r  c  /  R  S  ?  q",
+    "  ↑↓/jk move   ⏎ resume   r detail   c copy   / filter   1-0 pick   "
+    "a all   S sync   R refresh   ? help   q quit",
+    "  ↑↓/jk  ⏎ resume  r detail  c copy  / filter  1-0  a all  S sync  R  ?  q",
+    "  ↑↓  ⏎ resume  r  c  /  a  S  R  ?  q",
+    "  ↑↓  ⏎  r  c  /  q",
 )
 DETAIL_HINTS = (
-    "↑↓ scroll  PgUp/PgDn  g/G  r resume  c copy  R refresh  esc back  q quit",
-    "↑↓ scroll  PgUp/PgDn  g/G  r resume  c copy  esc back  q quit",
-    "↑↓  PgUp/PgDn  g/G  r resume  c  esc  q",
-    "↑↓  g/G  c  esc  q",
+    "  ↑↓ scroll   PgUp/PgDn   g/G   r resume   c copy   R refresh   esc back   q quit",
+    "  ↑↓ scroll  PgUp/PgDn  g/G  r resume  c copy  esc back  q quit",
+    "  ↑↓  PgUp/PgDn  g/G  r  c  esc  q",
+    "  ↑↓  g/G  c  esc  q",
 )
 RESUME_HINTS = (
-    "↑↓ scroll  PgUp/PgDn  g/G  c copy  esc back  q quit",
-    "↑↓  PgUp/PgDn  g/G  c  esc  q",
-    "↑↓  g/G  c  esc  q",
+    "  ↑↓ scroll   PgUp/PgDn   g/G   c copy   r detail   esc back   q quit",
+    "  ↑↓  PgUp/PgDn  g/G  c  r  esc  q",
+    "  ↑↓  g/G  c  esc  q",
 )
-HELP_HINTS = ("esc/⏎ close   q quit",)
+HELP_HINTS = ("  esc/⏎ close   q quit",)
 
 HELP_LINES = (
-    "PASE · keys",
+    "pase · keys",
     "",
     "  ↑ ↓ / j k      move the cursor",
     "  g / G          first / last item",
     "  1-9, 0         jump to the first ten visible rows",
     "  /              filter (terms are ANDed, accents ignored)",
-    "  Enter          open the full snapshot + git state",
-    "  r              resume briefing (cached)",
+    "  Enter          resume briefing (cached)",
+    "  r              full detail: snapshot, sessions, live git",
     "  c              copy the continuation prompt",
+    "  a              toggle --all (legacy items included)",
     "  R              re-read the database and git",
     "  S              run a deterministic sync (never the LLM)",
     "  ?              this help",
     "  q / Esc        quit",
     "",
+    "Glyphs: ● next action   ! blocked   ○ stale   ? legacy   ✓ done",
     "Read-only: done / dismiss / snooze stay in the plain CLI.",
 )
 
@@ -766,7 +879,7 @@ class PaseTui:
             self._handle_document(key, pause_key="r")
             return
         if state.mode == "resume":
-            self._handle_document(key, pause_key=None)
+            self._handle_document(key, pause_key="r", alternate="detail")
             return
 
         if state.editing_filter:
@@ -797,11 +910,14 @@ class PaseTui:
         elif len(key) == 1 and key.isdigit():
             state.jump(9 if key == "0" else int(key) - 1)
         elif key == "enter":
-            state.open_detail(self.conn, self.cfg)
-        elif key == "r":
             state.open_resume(self.conn, self.cfg)
+        elif key == "r":
+            state.open_detail(self.conn, self.cfg)
         elif key == "c":
             state.copy_selected()
+        elif key == "a":
+            state.toggle_all()
+            self.refresh(clear_cache=True)
         elif key == "R":
             self.refresh(clear_cache=True)
         elif key == "S":
@@ -828,7 +944,8 @@ class PaseTui:
         elif len(key) == 1 and key >= " ":
             state.set_query(state.query + key)
 
-    def _handle_document(self, key: str, pause_key: str | None) -> None:
+    def _handle_document(self, key: str, pause_key: str | None,
+                         alternate: str | None = None) -> None:
         state = self.state
         if key in ("q", "quit"):
             self.running = False
@@ -851,7 +968,10 @@ class PaseTui:
         elif key == "R":
             self.refresh(clear_cache=True)
         elif pause_key is not None and key == pause_key:
-            state.open_resume(self.conn, self.cfg)
+            if alternate == "detail":
+                state.open_detail(self.conn, self.cfg)
+            else:
+                state.open_resume(self.conn, self.cfg)
 
     # -- actions -------------------------------------------------------
     def refresh(self, clear_cache: bool = True) -> None:
@@ -865,7 +985,7 @@ class PaseTui:
         if state.selected_id() != before_id or state.selected_view() is None:
             if mode in ("detail", "resume"):
                 state.back_to_list()
-                state.message = "item left the inbox"
+                state.message = "item left the return view"
                 return
         if mode in ("detail", "resume") and state.selected_id():
             state.document(
@@ -897,7 +1017,7 @@ class PaseTui:
             f"sync: {report.get('discovered', 0)} live, "
             f"{report.get('new', 0)} new, "
             f"{report.get('events', 0)} events, "
-            f"{report.get('queued', 0)} queued"
+            f"{report.get('new_items', 0)} items"
         )
 
     # -- scrolling -----------------------------------------------------
@@ -918,9 +1038,12 @@ class PaseTui:
         )
 
     # -- drawing -------------------------------------------------------
+    def status_visible(self) -> bool:
+        return bool(self.state.message and not self.state.editing_filter)
+
     def body_height(self) -> int:
         _, height = terminal_size()
-        extra = 1 if self.state.message and not self.state.editing_filter else 0
+        extra = 1 if self.status_visible() else 0
         return max(1, height - 4 - extra)
 
     def draw(self) -> None:
@@ -929,13 +1052,13 @@ class PaseTui:
         if width < MIN_WIDTH or height < MIN_HEIGHT:
             lines = self._too_small(width, height)
         else:
-            lines = self._header(budget)
+            lines = [self._header(budget), self._rule(budget)]
             body_h = self.body_height()
             body = self._body(budget, body_h)
             body = body[:body_h]
             body += [""] * max(0, body_h - len(body))
             lines += body
-            if self.state.message and not self.state.editing_filter:
+            if self.status_visible():
                 lines.append(self._status(budget))
             lines.append(self._rule(budget))
             lines.append(self._footer(budget))
@@ -955,26 +1078,29 @@ class PaseTui:
     def _paint(self, text: str, code: str) -> str:
         return f"{code}{text}{RESET}" if self.color else text
 
-    def _header(self, budget: int) -> list[str]:
+    def _header(self, budget: int) -> str:
         state = self.state
+        count = len(state.views)
+        dirty = sum(1 for view in state.views if _value(view, "dirty", False))
+        blocked = sum(1 for view in state.views if _value(view, "blocked", False))
+        bits = [f"{count} item" + ("" if count == 1 else "s")]
+        if dirty:
+            bits.append(f"{dirty} dirty")
+        if blocked:
+            bits.append(f"{blocked} blocked")
+        if state.show_all:
+            bits.append("all")
         if state.query:
-            summary = (
-                f"{len(state.views)}/{len(state.all_views)} items"
-                f"  ·  /{state.query}"
-            )
-        else:
-            count = len(state.views)
-            summary = f"{count} item" + ("" if count == 1 else "s")
-        title = self._paint("PASE", BOLD)
-        left = f"{title}  {summary}"
-        hint = self._paint("R refresh  S sync  ? help", DIM)
-        if cell_width(strip_ansi(left)) + 3 + cell_width(
-                strip_ansi(hint)) <= budget:
-            gap = budget - cell_width(strip_ansi(left)) - cell_width(
-                strip_ansi(hint))
-            line = left + " " * gap + hint
-            return [line, self._rule(budget)]
-        return [truncate(strip_ansi(left), budget), self._rule(budget)]
+            bits.append(f"/{state.query}")
+        summary = "  ·  ".join(bits)
+        clock = f"updated {time.strftime('%H:%M:%S')}"
+        title = self._paint("pase", BOLD)
+        left_plain = f"  pase   {summary}"
+        left = f"  {title}   {summary}"
+        if cell_width(left_plain) + cell_width(clock) + 2 > budget:
+            return truncate(left_plain, budget)
+        gap = max(1, budget - cell_width(left_plain) - cell_width(clock) - 1)
+        return left + " " * gap + self._paint(clock, DIM)
 
     def _rule(self, budget: int) -> str:
         return self._paint("─" * budget, DIM)
@@ -1024,28 +1150,49 @@ class PaseTui:
                 ]
             return [
                 "",
-                truncate("  Nothing needs attention.", budget),
+                truncate("  " + inbox.RETURN_EMPTY, budget),
                 "",
-                truncate("  S runs a sync · R re-reads the database · q quits",
-                         budget),
+                truncate(
+                    "  `pase checkpoint '<next action>'` · a toggles --all · "
+                    "S syncs · q quits",
+                    budget,
+                ),
             ]
 
-        visible = max(1, body_h // ROW_HEIGHT)
+        preview = state.selected_view() is not None and budget >= 60 and body_h >= 8
+        if preview:
+            list_h = min(len(state.views), max(2, (body_h - 1) // 2))
+            preview_h = body_h - 1 - list_h
+            if preview_h < 3:
+                preview = False
+        if not preview:
+            list_h = body_h
+
         total = len(state.views)
         start = 0
-        if total > visible:
-            start = max(0, min(state.cursor - visible // 2, total - visible))
+        if total > list_h:
+            start = max(0, min(state.cursor - list_h // 2, total - list_h))
         lines: list[str] = []
-        for index in range(start, min(total, start + visible)):
+        for index in range(start, min(total, start + list_h)):
             view = state.views[index]
             try:
-                lines.extend(render_row(
+                lines.append(render_row(
                     view, budget, selected=index == state.cursor,
-                    color=self.color,
+                    color=self.color, index=index,
                 ))
             except Exception as exc:
                 lines.append(truncate(f"  ! row error: {exc}", budget))
-                lines.append("")
+        lines += [""] * max(0, list_h - len(lines))
+        if not preview:
+            return lines
+
+        lines.append(self._rule(budget))
+        view = state.selected_view()
+        preview_lines = state.preview(
+            view, budget, self.color, max_lines=max(0, preview_h)
+        )
+        lines.extend(truncate(line, budget) for line in preview_lines)
+        lines += [""] * max(0, preview_h - len(preview_lines))
         return lines
 
     def _document_body(self, budget: int, body_h: int) -> list[str]:
@@ -1057,16 +1204,17 @@ class PaseTui:
         return [truncate(line, budget) for line in window]
 
     def _too_small(self, width: int, height: int) -> list[str]:
+        budget = max(1, width - 1)
         return [
             "",
-            truncate("  PASE", max(1, width - 1)),
-            truncate("  terminal too small", max(1, width - 1)),
+            truncate("  pase", budget),
+            truncate("  terminal too small", budget),
             truncate(
                 f"  need at least {MIN_WIDTH}x{MIN_HEIGHT}, have {width}x{height}",
-                max(1, width - 1),
+                budget,
             ),
             "",
-            truncate("  q quits", max(1, width - 1)),
+            truncate("  q quits", budget),
         ]
 
 

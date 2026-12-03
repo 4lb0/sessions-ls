@@ -1,6 +1,8 @@
 # PASE configuration — copy to ~/.config/pase/config.toml
 #
 # Every key below is optional. Environment variables win over this file.
+# PASE v2 is checkpoint-first: `pase checkpoint "<next action>"` creates an
+# item. Sync only discovers sessions and ingests transcript deltas by default.
 # Local Ollama defaults to a 2048-token context, so the digest is deliberately
 # small (6000 chars ≈ 1500 tokens). See pase/README.md to raise it.
 
@@ -21,10 +23,18 @@ enabled = true
 
 [sync]
 watch_interval = 120
+# Never create a work item from a discovered session. Only a deliberate
+# `pase checkpoint` creates items in v2.
+auto_items = false
+# `pase sync` is deterministic by default; `pase sync --analyze` opts in.
+auto_analyze = false
 # Run the model during the opportunistic sync that precedes every command.
 # Off by default so `pase` never blocks on a slow endpoint.
 analyze_on_invocation = false
 
 [inbox]
+# The return view only shows deliberate checkpoints; --all shows legacy items.
+only_checkpointed = true
+max_rows = 5
 # Hide items whose live sessions are all still working.
 hide_working = true

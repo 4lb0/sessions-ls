@@ -13,10 +13,175 @@ from .models import (
     CLASSIFICATION_RANK,
     DEFAULT_CLASSIFICATION,
     ITEM_ACTIVE,
-    SOURCE_LLM,
+    SOURCE_DETERMINISTIC,
 )
 
 MAX_ROWS = 30
+RETURN_EMPTY = (
+    "No checkpoints yet. Run `pase checkpoint '<next action>'` "
+    "when you stop working."
+)
+STALE_SECONDS = 3 * 86400
+LEGACY_ORIGIN = "session"
+
+
+def _has_user_snapshot(conn, item_id: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM snapshots WHERE work_item_id=? AND source='user' LIMIT 1",
+        (item_id,),
+    ).fetchone()
+    return row is not None
+
+
+def _checkpointed(conn, item) -> bool:
+    if (item["origin"] or "") == "checkpoint":
+        return True
+    return _has_user_snapshot(conn, item["id"])
+
+
+def _glyph(view: dict) -> tuple[str, str]:
+    """Return ``(glyph, semantic)`` for one item.
+
+    ``●`` active with a next action, ``!`` blocked/needs a decision, ``○``
+    stale (>3 days since the checkpoint), ``?`` no checkpoint/legacy, ``✓``
+    done (only reachable from an explicit closed-item view).
+    """
+    if view["item"]["status"] == "done":
+        return "✓", "done"
+    if view["blocked"]:
+        return "!", "blocked"
+    if not view["checkpoint_at"]:
+        return "?", "legacy"
+    if view["stale"]:
+        return "○", "stale"
+    return "●", "active"
+
+
+def _badges(view: dict) -> list[str]:
+    badges: list[str] = []
+    if view["blocked"]:
+        badges.append("[blocked]")
+    if view["unclear"]:
+        badges.append("[unclear]")
+    if view["legacy"]:
+        badges.append("[legacy]")
+    if view["stale"]:
+        badges.append("[stale]")
+    return badges
+
+
+def build_view(conn, item, now: float) -> dict | None:
+    sessions = db.item_sessions(conn, item["id"])
+    snapshot = db.latest_snapshot(conn, item["id"])
+    why = effective_why(item, snapshot)
+    git = _git_of(snapshot)
+    session_activity = [
+        int(s["last_activity"] or s["last_seen"] or 0) for s in sessions
+    ]
+    checkpoint_at = int(item["checkpoint_at"] or 0)
+    last_activity = max(session_activity) if session_activity else 0
+    last_activity = max(
+        last_activity, checkpoint_at, int(item["updated_at"] or 0)
+    )
+    statuses = [s["status"] or "unknown" for s in sessions]
+    detached = [bool(s["detached"]) for s in sessions]
+    project = (
+        (item["project"] or "").strip()
+        or next((s["project"] for s in sessions if s["project"]), "")
+    )
+    classification = (
+        snapshot["classification"] if snapshot is not None else DEFAULT_CLASSIFICATION
+    )
+    unclear = bool(snapshot["unclear"]) if snapshot is not None else not bool(why)
+    legacy = not _checkpointed(conn, item)
+    stale = bool(checkpoint_at) and (now - checkpoint_at) > STALE_SECONDS
+    view = {
+        "item": item,
+        "sessions": sessions,
+        "snapshot": snapshot,
+        "why": why,
+        "classification": classification,
+        "rank": CLASSIFICATION_RANK.get(classification, 3),
+        "source": snapshot["source"] if snapshot is not None else None,
+        "unanalyzed": snapshot is None or snapshot["source"] == SOURCE_DETERMINISTIC,
+        "project": project,
+        "cwd": (item["cwd"] or "") or next(
+            (s["cwd"] for s in sessions if s["cwd"]), ""
+        ),
+        "checkpoint_at": checkpoint_at,
+        "origin": item["origin"] or LEGACY_ORIGIN,
+        "legacy": legacy,
+        "blocked": bool(item["blocked"]),
+        "stale": stale,
+        "last_activity": last_activity,
+        "age": human_age(checkpoint_at or last_activity, now),
+        "statuses": statuses,
+        "detached": detached,
+        "dirty": bool(git.get("dirty")),
+        "git": git,
+        "next_action": (snapshot["next_action"] if snapshot is not None else ""),
+        "done": (snapshot["done"] if snapshot is not None else ""),
+        "decisions": (snapshot["decisions"] if snapshot is not None else ""),
+        "remaining": (snapshot["remaining"] if snapshot is not None else ""),
+        "unclear": unclear,
+        "note": item["note"] or "",
+    }
+    view["glyph"], view["glyph_kind"] = _glyph(view)
+    view["badges"] = _badges(view)
+    return view
+
+
+def list_views(
+    conn,
+    cfg,
+    now: float | None = None,
+    include_closed: bool = False,
+    show_all: bool = False,
+    limit: int | None = None,
+) -> list[dict]:
+    now = now if now is not None else time.time()
+    sql = "SELECT * FROM work_items"
+    rows = conn.execute(sql).fetchall()
+    views: list[dict] = []
+    only_checkpointed = bool(getattr(cfg, "only_checkpointed", True))
+    for item in rows:
+        if not include_closed:
+            if item["status"] != ITEM_ACTIVE or item["merged_into"]:
+                continue
+            if item["snoozed_until"] and int(item["snoozed_until"]) > int(now):
+                continue
+        view = build_view(conn, item, now)
+        if view is None:
+            continue
+        if not include_closed and not show_all and only_checkpointed:
+            # The return view is deliberately short: only deliberate
+            # checkpoints. Legacy session items stay in the DB and in --all.
+            if view["legacy"]:
+                continue
+        if not include_closed and not show_all:
+            # Never render a blank row: without a snapshot an item is only
+            # interesting when it is actually awaiting the user. Checkpoint
+            # items are allowed even with no sessions.
+            if view["snapshot"] is None and not any(
+                status in ATTENTION_STATUSES for status in view["statuses"]
+            ):
+                continue
+            live = [s for s, det in zip(view["sessions"], view["detached"]) if not det]
+            if (cfg.hide_working and live and all(
+                s["status"] == "working" for s in live
+            ) and not view["blocked"]):
+                continue
+        views.append(view)
+
+    views.sort(key=lambda v: (
+        0 if v["checkpoint_at"] else 1,
+        -v["checkpoint_at"],
+        0 if v["dirty"] else 1,
+        -v["last_activity"],
+    ))
+    if limit is not None and limit >= 0:
+        views = views[:limit]
+    return views
 
 
 def human_age(ts, now: float | None = None) -> str:
@@ -72,77 +237,6 @@ def _git_of(snapshot) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def build_view(conn, item, now: float) -> dict | None:
-    sessions = db.item_sessions(conn, item["id"])
-    if not sessions:
-        return None
-    snapshot = db.latest_snapshot(conn, item["id"])
-    why = effective_why(item, snapshot)
-    git = _git_of(snapshot)
-    last_activity = max(
-        int(s["last_activity"] or s["last_seen"] or 0) for s in sessions
-    )
-    statuses = [s["status"] or "unknown" for s in sessions]
-    detached = [bool(s["detached"]) for s in sessions]
-    project = next((s["project"] for s in sessions if s["project"]), "")
-    classification = (
-        snapshot["classification"] if snapshot is not None else DEFAULT_CLASSIFICATION
-    )
-    return {
-        "item": item,
-        "sessions": sessions,
-        "snapshot": snapshot,
-        "why": why,
-        "classification": classification,
-        "rank": CLASSIFICATION_RANK.get(classification, 3),
-        "source": snapshot["source"] if snapshot is not None else None,
-        "unanalyzed": snapshot is None or snapshot["source"] != SOURCE_LLM,
-        "project": project,
-        "last_activity": last_activity,
-        "age": human_age(last_activity, now),
-        "statuses": statuses,
-        "detached": detached,
-        "dirty": bool(git.get("dirty")),
-        "git": git,
-        "next_action": (snapshot["next_action"] if snapshot is not None else ""),
-        "unclear": bool(snapshot["unclear"]) if snapshot is not None else False,
-        "note": item["note"] or "",
-    }
-
-
-def list_views(conn, cfg, now: float | None = None, include_closed: bool = False) -> list[dict]:
-    now = now if now is not None else time.time()
-    sql = "SELECT * FROM work_items"
-    rows = conn.execute(sql).fetchall()
-    views: list[dict] = []
-    for item in rows:
-        if not include_closed:
-            if item["status"] != ITEM_ACTIVE or item["merged_into"]:
-                continue
-            if item["snoozed_until"] and int(item["snoozed_until"]) > int(now):
-                continue
-        view = build_view(conn, item, now)
-        if view is None:
-            continue
-        if not include_closed:
-            # Never render a blank row: without a snapshot an item is only
-            # interesting when it is actually awaiting the user.
-            if view["snapshot"] is None and not any(
-                status in ATTENTION_STATUSES for status in view["statuses"]
-            ):
-                continue
-            live = [s for s, det in zip(view["sessions"], view["detached"]) if not det]
-            if cfg.hide_working and live and all(
-                s["status"] == "working" for s in live
-            ):
-                continue
-        views.append(view)
-
-    views.sort(key=lambda v: (v["rank"], 0 if v["dirty"] else 1,
-                              -v["last_activity"]))
-    return views
-
-
 def _truncate(text: str, width: int) -> str:
     text = " ".join((text or "").split())
     if len(text) <= width:
@@ -150,34 +244,115 @@ def _truncate(text: str, width: int) -> str:
     return text[: max(0, width - 1)].rstrip() + "…"
 
 
-def render_inbox(conn, cfg, now: float | None = None) -> str:
+def _dirty_mark(view: dict) -> str:
+    return "*" if view["dirty"] else " "
+
+
+def render_inbox(conn, cfg, now: float | None = None,
+                 show_all: bool = False) -> str:
+    """The return view: at most ``[inbox] max_rows`` checkpointed items.
+
+    ``show_all`` prints every active item, including legacy session-created
+    ones, with a ``[legacy]`` badge. Never falls back to session items when the
+    return list is empty.
+    """
     now = now if now is not None else time.time()
-    views = list_views(conn, cfg, now)
-    lines: list[str] = []
+    all_views = list_views(conn, cfg, now, show_all=show_all)
+    total = len(all_views)
+    cap = None if show_all else int(getattr(cfg, "max_rows", 5) or 0)
+    views = all_views if cap is None else all_views[: max(0, cap)]
     if not views:
-        lines.append("Nothing needs attention.")
-        lines.append("")
-        lines.append("PASE keeps tracking sessions in the background;")
-        lines.append("`pase sync` reconciles now, `pase --help` lists commands.")
-        return "\n".join(lines)
+        return RETURN_EMPTY if not show_all else "No active items."
 
     width_id = max(len(v["item"]["id"]) for v in views)
-    for view in views[:MAX_ROWS]:
-        badge = "  [unanalyzed]" if view["unanalyzed"] else ""
-        head = (
-            f"{view['item']['id']:<{width_id}}  {view['project'] or '-':<18}  "
-            f"{view['age']:>4}{badge}"
+    project_width = max(
+        6, min(20, max(len(v["project"] or "-") for v in views))
+    )
+    lines: list[str] = []
+    for view in views:
+        item_id = view["item"]["id"]
+        project = (view["project"] or "-")[:project_width]
+        age = view["age"] if view["checkpoint_at"] else "-"
+        prefix = (
+            f"{item_id:<{width_id}}  {project:<{project_width}}"
+            f"{_dirty_mark(view)}  {age:>4}  {view['glyph']}  "
         )
+        why = _truncate(
+            view["why"] or "(unclear — add --why)", 92
+        )
+        head = f"{prefix}why: {why}"
+        if view["badges"]:
+            head += "  " + " ".join(view["badges"])
         lines.append(head)
-        why = view["why"] or "(no goal captured yet)"
-        if view["unclear"]:
-            why += "  [unclear]"
-        lines.append(f"  why:  {_truncate(why, 88)}")
-        if view["next_action"]:
-            lines.append(f"  next: {_truncate(view['next_action'], 88)}")
-    if len(views) > MAX_ROWS:
-        lines.append(f"… {len(views) - MAX_ROWS} more items")
+        next_action = view["next_action"] or "(no next action)"
+        lines.append(
+            " " * len(prefix) + "next: " + _truncate(next_action, 92)
+        )
+
+    if not show_all and total > len(views):
+        lines.append(
+            f"… {total - len(views)} more item"
+            f"{'' if total - len(views) == 1 else 's'} · pase --all"
+        )
     return "\n".join(lines)
+
+
+def views_json(conn, cfg, now: float | None = None,
+               show_all: bool = False) -> dict:
+    """Stable JSON shape for ``pase --json`` (same view as the return list)."""
+    now = now if now is not None else time.time()
+    all_views = list_views(conn, cfg, now, show_all=show_all)
+    cap = None if show_all else int(getattr(cfg, "max_rows", 5) or 0)
+    views = all_views if cap is None else all_views[: max(0, cap)]
+
+    def session_payload(session) -> dict:
+        return {
+            "key": session["key"],
+            "kind": session["kind"],
+            "session_id": session["session_id"],
+            "status": session["status"],
+            "cwd": session["cwd"],
+            "project": session["project"],
+            "tmux_target": session["tmux_target"],
+            "detached": bool(session["detached"]),
+        }
+
+    items = []
+    for view in views:
+        snapshot = view["snapshot"]
+        items.append({
+            "id": view["item"]["id"],
+            "project": view["project"],
+            "cwd": view["cwd"],
+            "status": view["item"]["status"],
+            "origin": view["origin"],
+            "legacy": view["legacy"],
+            "blocked": view["blocked"],
+            "unclear": view["unclear"],
+            "stale": view["stale"],
+            "dirty": view["dirty"],
+            "glyph": view["glyph"],
+            "age": view["age"],
+            "checkpoint_at": view["checkpoint_at"] or None,
+            "updated_at": view["item"]["updated_at"],
+            "why": view["why"],
+            "done": view["done"],
+            "decisions": view["decisions"],
+            "remaining": view["remaining"],
+            "next_action": view["next_action"],
+            "classification": view["classification"],
+            "source": view["source"],
+            "git": view["git"],
+            "sessions": [session_payload(s) for s in view["sessions"]],
+            "resume": f"pase resume {view['item']['id']}",
+        })
+    return {
+        "generated_at": int(now),
+        "all": bool(show_all),
+        "count": len(items),
+        "total": len(all_views),
+        "items": items,
+    }
 
 
 def render_show(conn, item_id: str, cfg, now: float | None = None,
@@ -187,11 +362,18 @@ def render_show(conn, item_id: str, cfg, now: float | None = None,
         return f"no such work item: {item_id}"
     now = now if now is not None else time.time()
     view = build_view(conn, item, now)
-    if view is None:
-        return f"{item['id']}: no sessions attached"
 
     lines = [f"{item['id']}  {item['status']}"
              + (f"  → merged into {item['merged_into']}" if item["merged_into"] else "")]
+    if view["badges"]:
+        lines[0] += "  " + " ".join(view["badges"])
+    if view["checkpoint_at"]:
+        lines.append(
+            "checkpoint "
+            + time.strftime(
+                "%Y-%m-%d %H:%M", time.localtime(view["checkpoint_at"])
+            )
+        )
     if item["snoozed_until"]:
         lines.append(f"snoozed until {time.strftime('%Y-%m-%d %H:%M', time.localtime(item['snoozed_until']))}")
     lines.append("")
@@ -217,6 +399,8 @@ def render_show(conn, item_id: str, cfg, now: float | None = None,
 
     lines.append("")
     lines.append("Sessions")
+    if not view["sessions"]:
+        lines.append("  (checkpoint only — no session attached)")
     for session in view["sessions"]:
         flag = " (detached)" if session["detached"] else ""
         lines.append(
@@ -241,10 +425,15 @@ def render_show(conn, item_id: str, cfg, now: float | None = None,
             lines.append(f"  {cwd}: {gitinfo.summary_line(info)}")
             for line in (info.get("status_short") or "").splitlines()[:8]:
                 lines.append(f"    {line}")
-        if not seen_cwds:
+        if not seen_cwds and view["cwd"]:
+            info = gitinfo.collect(view["cwd"])
+            lines.append(f"  {view['cwd']}: {gitinfo.summary_line(info)}")
+        elif not seen_cwds:
             lines.append("  (no working directory)")
     else:
         lines.append(f"  {gitinfo.summary_line(view['git'])}")
+    lines.append("")
+    lines.append(f"Resume with: pase resume {item['id']}")
     return "\n".join(lines)
 
 
@@ -275,7 +464,7 @@ def _bullets(text: str) -> list[str]:
 def _status_line(view: dict) -> str:
     statuses = view["statuses"]
     if not statuses:
-        return "unknown"
+        return "no session"
     parts = []
     for status in dict.fromkeys(statuses):
         count = statuses.count(status)
@@ -286,19 +475,19 @@ def _status_line(view: dict) -> str:
 
 
 def continuation_prompt(view: dict) -> str:
-    snap = view["snapshot"]
     fields = {
         "why_goal": view["why"],
-        "done": snap["done"] if snap else "",
-        "decisions": snap["decisions"] if snap else "",
-        "remaining": snap["remaining"] if snap else "",
-        "next_action": snap["next_action"] if snap else "",
+        "done": view["done"],
+        "decisions": view["decisions"],
+        "remaining": view["remaining"],
+        "next_action": view["next_action"],
     }
     session = view["sessions"][0] if view["sessions"] else None
     lines = [
         "We are resuming a coding session captured by PASE.",
         "",
         f"Project: {view['project'] or '(unknown)'}",
+        f"Repo state: {gitinfo.summary_line(view['git'])}",
         f"Why & goal: {fields['why_goal'] or '(unknown)'}",
         f"Done: {fields['done'] or '(unknown)'}",
         f"Decisions: {fields['decisions'] or '(none recorded)'}",
@@ -321,8 +510,6 @@ def render_resume(conn, item_id: str, cfg, now: float | None = None) -> str:
         return f"no such work item: {item_id}"
     now = now if now is not None else time.time()
     view = build_view(conn, item, now)
-    if view is None:
-        return f"{item['id']}: no sessions attached"
 
     lines = [f"PASE resume · {item['id']} · {view['project'] or '-'}", ""]
     lines.append("Why & Goal")
@@ -336,6 +523,11 @@ def render_resume(conn, item_id: str, cfg, now: float | None = None) -> str:
         f"  {_status_line(view)} · {view['classification']}"
         + (" · [unanalyzed]" if view["unanalyzed"] else "")
     )
+    lines.append("")
+    lines.append("Verified state")
+    lines.append(f"  git: {gitinfo.summary_line(view['git'])}")
+    if view["done"]:
+        lines.append(f"  done: {view['done']}")
     snap = view["snapshot"]
     for label, key in (("Done", "done"), ("Decisions", "decisions"),
                        ("Remaining", "remaining")):
@@ -344,9 +536,11 @@ def render_resume(conn, item_id: str, cfg, now: float | None = None) -> str:
         lines.extend(_bullets(snap[key] if snap is not None else ""))
     lines.append("")
     lines.append("Next action")
-    lines.append(f"  {snap['next_action'] if snap is not None and snap['next_action'] else '(unknown)'}")
+    lines.append(f"  {view['next_action'] or '(unknown)'}")
     lines.append("")
     lines.append("Sessions")
+    if not view["sessions"]:
+        lines.append("  (checkpoint only — no session attached)")
     for session in view["sessions"]:
         flag = " (detached)" if session["detached"] else ""
         lines.append(f"  {session['key']}  {session['status'] or 'unknown'}{flag}")

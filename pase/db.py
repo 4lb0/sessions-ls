@@ -13,7 +13,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 class SchemaError(RuntimeError):
@@ -35,6 +35,13 @@ CREATE TABLE IF NOT EXISTS work_items (
     note          TEXT,
     snoozed_until INTEGER,
     merged_into   TEXT,
+    -- v2 return model: a deliberate checkpoint creates an item. Items made by
+    -- the old session auto-flow keep origin='session' and are hidden by default.
+    origin        TEXT NOT NULL DEFAULT 'session',
+    cwd           TEXT,
+    project       TEXT,
+    checkpoint_at INTEGER,
+    blocked       INTEGER NOT NULL DEFAULT 0,
     created_at    INTEGER NOT NULL,
     updated_at    INTEGER NOT NULL
 );
@@ -192,13 +199,40 @@ def init_db(conn: sqlite3.Connection) -> sqlite3.Connection:
             )
         # Future migrations go here, in order. v1 is the initial schema.
         if version < SCHEMA_VERSION:
+            _migrate(conn, version)
             conn.execute(
                 "UPDATE meta SET value=? WHERE key='schema_version'",
                 (str(SCHEMA_VERSION),),
             )
     conn.commit()
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS work_items_origin_idx "
+        "ON work_items (origin, checkpoint_at DESC)"
+    )
     seed_prompt_templates(conn)
     return conn
+
+
+def _migrate(conn: sqlite3.Connection, version: int) -> None:
+    """Forward-only, idempotent migrations for an existing state DB."""
+    if version < 2:
+        columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(work_items)")
+        }
+        additions = (
+            ("origin", "origin TEXT NOT NULL DEFAULT 'session'"),
+            ("cwd", "cwd TEXT"),
+            ("project", "project TEXT"),
+            ("checkpoint_at", "checkpoint_at INTEGER"),
+            ("blocked", "blocked INTEGER NOT NULL DEFAULT 0"),
+        )
+        for name, ddl in additions:
+            if name not in columns:
+                conn.execute(f"ALTER TABLE work_items ADD COLUMN {ddl}")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS work_items_origin_idx "
+            "ON work_items (origin, checkpoint_at DESC)"
+        )
 
 
 def seed_prompt_templates(conn: sqlite3.Connection) -> None:
@@ -249,13 +283,19 @@ def create_work_item(
     conn: sqlite3.Connection,
     why_goal: str | None = None,
     now_ts: int | None = None,
+    *,
+    origin: str = "session",
+    cwd: str | None = None,
+    project: str | None = None,
+    checkpoint_at: int | None = None,
 ) -> str:
     item_id = new_work_item_id(conn)
     ts = now_ts if now_ts is not None else now()
     conn.execute(
-        "INSERT INTO work_items (id, status, why_goal, created_at, updated_at) "
-        "VALUES (?, 'active', ?, ?, ?)",
-        (item_id, why_goal, ts, ts),
+        "INSERT INTO work_items (id, status, why_goal, origin, cwd, project, "
+        "checkpoint_at, created_at, updated_at) "
+        "VALUES (?, 'active', ?, ?, ?, ?, ?, ?, ?)",
+        (item_id, why_goal, origin, cwd, project, checkpoint_at, ts, ts),
     )
     conn.commit()
     return item_id

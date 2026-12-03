@@ -9,6 +9,10 @@ from helpers import PaseTest
 
 
 class CommandTest(PaseTest):
+    def setUp(self):
+        super().setUp()
+        self.legacy_defaults()
+
     def add_session(self, conn, key: str, status: str = "awaiting") -> str | None:
         item = db.create_work_item(conn)
         kind, session_id = key.split(":", 1)

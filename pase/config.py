@@ -71,6 +71,10 @@ class Config:
     watch_interval: int = 120
     max_digest_chars: int = 6000
     hide_working: bool = True
+    only_checkpointed: bool = True
+    max_rows: int = 5
+    sync_auto_items: bool = False
+    sync_auto_analyze: bool = False
     sync_analyze_on_invocation: bool = False
     color: bool = True
 
@@ -128,11 +132,21 @@ def load_config(path: str | Path | None = None) -> Config:
             sync_analyze_on_invocation=bool(
                 sync.get("analyze_on_invocation", Config.sync_analyze_on_invocation)
             ),
+            sync_auto_items=bool(
+                sync.get("auto_items", Config.sync_auto_items)
+            ),
+            sync_auto_analyze=bool(
+                sync.get("auto_analyze", Config.sync_auto_analyze)
+            ),
             max_digest_chars=int(
                 llm.get("max_digest_chars",
                         digest.get("max_chars", Config.max_digest_chars))
             ),
             hide_working=bool(inbox.get("hide_working", Config.hide_working)),
+            only_checkpointed=bool(
+                inbox.get("only_checkpointed", Config.only_checkpointed)
+            ),
+            max_rows=int(inbox.get("max_rows", Config.max_rows)),
         )
     except (AttributeError, TypeError, ValueError) as exc:
         raise ConfigError(f"{path}: invalid configuration ({exc})") from None
@@ -178,12 +192,23 @@ def load_config(path: str | Path | None = None) -> Config:
             cfg.max_digest_chars = value
     if _env_bool("PASE_HIDE_WORKING") is not None:
         cfg.hide_working = _env_bool("PASE_HIDE_WORKING")  # type: ignore[assignment]
+    if _env_bool("PASE_ONLY_CHECKPOINTED") is not None:
+        cfg.only_checkpointed = _env_bool("PASE_ONLY_CHECKPOINTED")  # type: ignore[assignment]
+    if os.environ.get("PASE_MAX_ROWS"):
+        value = _env_int("PASE_MAX_ROWS")
+        if value is not None:
+            cfg.max_rows = value
+    if _env_bool("PASE_SYNC_AUTO_ITEMS") is not None:
+        cfg.sync_auto_items = _env_bool("PASE_SYNC_AUTO_ITEMS")  # type: ignore[assignment]
+    if _env_bool("PASE_SYNC_AUTO_ANALYZE") is not None:
+        cfg.sync_auto_analyze = _env_bool("PASE_SYNC_AUTO_ANALYZE")  # type: ignore[assignment]
     if _env_bool("PASE_SYNC_ANALYZE") is not None:
         cfg.sync_analyze_on_invocation = _env_bool("PASE_SYNC_ANALYZE")  # type: ignore[assignment]
     if os.environ.get("NO_COLOR") is not None or _env_bool("PASE_COLOR") is False:
         cfg.color = False
 
     cfg.max_digest_chars = max(200, cfg.max_digest_chars)
+    cfg.max_rows = max(1, cfg.max_rows)
     cfg.llm_timeout = max(1.0, cfg.llm_timeout)
     cfg.llm_retry_seconds = max(0, cfg.llm_retry_seconds)
     cfg.llm_max_attempts = max(1, cfg.llm_max_attempts)

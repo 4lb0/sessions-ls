@@ -7,6 +7,10 @@ from helpers import PaseTest
 
 
 class InboxTest(PaseTest):
+    def setUp(self):
+        super().setUp()
+        self.legacy_defaults()
+
     def add_item(self, conn, key: str, status: str = "awaiting",
                  classification: str = "incomplete", activity: int | None = None,
                  dirty: bool = False, source: str = "llm",
@@ -58,7 +62,7 @@ class InboxTest(PaseTest):
         )
         self.assertEqual(len(ids), 2)
 
-    def test_order_classification_dirty_activity(self):
+    def test_order_checkpoint_dirty_activity(self):
         conn = self.connect()
         now = int(time.time())
         a = self.add_item(conn, "claude:a", classification="incomplete",
@@ -68,7 +72,7 @@ class InboxTest(PaseTest):
         c = self.add_item(conn, "claude:c", classification="incomplete",
                           activity=now - 10, dirty=True)
         ids = [view["item"]["id"] for view in inbox.list_views(conn, self.cfg)]
-        self.assertEqual(ids, [c, a, b])
+        self.assertEqual(ids, [b, c, a])
 
     def test_hide_working_but_keep_detached(self):
         conn = self.connect()
@@ -81,11 +85,11 @@ class InboxTest(PaseTest):
         self.assertIn(detached, ids)
         self.assertEqual(len(ids), 2)
 
-    def test_render_is_short_and_marks_unanalyzed(self):
+    def test_render_is_short_and_marks_legacy(self):
         conn = self.connect()
         self.add_item(conn, "claude:x", source="deterministic")
         text = inbox.render_inbox(conn, self.cfg)
-        self.assertIn("[unanalyzed]", text)
+        self.assertIn("[legacy]", text)
         self.assertIn("why:", text)
         self.assertIn("next:", text)
 

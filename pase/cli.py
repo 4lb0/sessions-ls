@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sqlite3
 import sys
 import time
 
-from . import analysis, db, inbox, sync
+from . import analysis, checkpoint, db, inbox, sync
 from .config import ConfigError, load_config
 from .models import ITEM_ACTIVE, ITEM_DISMISSED, ITEM_DONE
 
@@ -35,12 +36,31 @@ def build_parser() -> argparse.ArgumentParser:
         prog="pase",
         description="Pending Agent Session Evaluation: what unfinished agent "
                     "work needs you, and why you started it.",
-        epilog="With no command, prints the prioritized inbox.",
+        epilog="With no command, prints the return view (at most five checkpoints).",
     )
     parser.add_argument("--no-sync", action="store_true",
                         help="skip the opportunistic sync before this command")
+    parser.add_argument("--all", action="store_true",
+                        help="show every active item, including legacy sessions")
+    parser.add_argument("--json", action="store_true",
+                        help="print the return view (or --all view) as JSON")
     parser.add_argument("--version", action="version", version="pase 0.1.0")
     sub = parser.add_subparsers(dest="command", metavar="command")
+
+    p = sub.add_parser(
+        "checkpoint", parents=[common],
+        help="record why / done / remaining and one next action (no LLM)",
+    )
+    p.add_argument("next_action", help="the one concrete action to resume with")
+    p.add_argument("--why", default=None, help="replace Why & Goal")
+    p.add_argument("--done", default=None, help="replace verified done")
+    p.add_argument("--remaining", default=None, help="replace remaining work")
+    p.add_argument("--blocked", action="store_true",
+                   help="mark the item as needing a decision")
+    p.add_argument("--session", default=None,
+                   help="attach a session (kind:id, id, or unique prefix)")
+    p.add_argument("--project", default=None,
+                   help="project path (default: current directory)")
 
     p = sub.add_parser("show", parents=[common], help="full snapshot and session refs")
     p.add_argument("id")
@@ -83,16 +103,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("session")
 
     p = sub.add_parser("sync", parents=[common],
-                       help="discover, ingest and analyze (also --watch)")
+                       help="discover and ingest sessions (no items or LLM)")
     p.add_argument("--watch", action="store_true", help="foreground poller")
     p.add_argument("--interval", type=float, default=None,
                    help="seconds between passes (default 120, minimum 0.5)")
+    p.add_argument("--analyze", action="store_true",
+                   help="also run the opt-in LLM analysis queue")
 
     sub.add_parser(
         "tui", parents=[common],
-        help="interactive full-screen inbox (requires a TTY)",
-        description="Interactive full-screen inbox. Requires a terminal on "
-                    "stdin and stdout; the plain `pase` inbox stays scriptable.",
+        help="interactive full-screen return view (requires a TTY)",
+        description="Interactive full-screen return view. Requires a terminal "
+                    "on stdin and stdout; the plain `pase` view stays scriptable.",
     )
     return parser
 
@@ -125,6 +147,7 @@ def _print_sync(report: dict) -> None:
     bits = [
         f"{report.get('discovered', 0)} live",
         f"{report.get('new', 0)} new",
+        f"{report.get('new_items', 0)} items",
         f"{report.get('events', 0)} events",
         f"{report.get('queued', 0)} queued",
         f"{report.get('detached', 0)} detached",
@@ -174,8 +197,17 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if command == "inbox":
-            print(inbox.render_inbox(conn, cfg))
+            show_all = bool(getattr(args, "all", False))
+            if getattr(args, "json", False):
+                print(json.dumps(
+                    inbox.views_json(conn, cfg, show_all=show_all),
+                    indent=2, ensure_ascii=False,
+                ))
+            else:
+                print(inbox.render_inbox(conn, cfg, show_all=show_all))
             return 0
+        if command == "checkpoint":
+            return _checkpoint(conn, cfg, args)
         if command == "show":
             if db.resolve_item(conn, args.id) is None:
                 _warn(f"no such work item: {args.id}")
@@ -213,7 +245,10 @@ def main(argv: list[str] | None = None) -> int:
         if command == "split":
             return _split(conn, cfg, args.id, args.session)
         if command == "sync":
-            return _sync(cfg, args.watch, args.interval)
+            analyze = bool(
+                args.analyze or getattr(cfg, "sync_auto_analyze", False)
+            )
+            return _sync(cfg, args.watch, args.interval, analyze=analyze)
         if command == "tui":
             from . import tui
 
@@ -222,6 +257,31 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     finally:
         conn.close()
+
+
+def _checkpoint(conn, cfg, args) -> int:
+    try:
+        result = checkpoint.record(
+            conn,
+            cfg,
+            args.next_action,
+            why=args.why,
+            done=args.done,
+            remaining=args.remaining,
+            blocked=args.blocked,
+            session_ref=args.session,
+            project_path=args.project,
+        )
+    except checkpoint.CheckpointError as exc:
+        _warn(str(exc))
+        return 2
+    except Exception as exc:
+        _warn(f"checkpoint failed: {exc}")
+        return 1
+    if args.session and result["session"] is None:
+        _warn(f"session not found: {args.session}")
+    print(checkpoint.format_result(result))
+    return 0
 
 
 def _set_status(conn, item_id: str, status: str, verb: str) -> int:
@@ -480,12 +540,13 @@ def _split(conn, cfg, item_id: str, session_ref: str) -> int:
     return 0
 
 
-def _sync(cfg, watch: bool, interval: int | None) -> int:
+def _sync(cfg, watch: bool, interval: int | None,
+          analyze: bool = False) -> int:
     interval = max(0.5, float(interval if interval is not None
                                else cfg.watch_interval))
     if not watch:
         try:
-            report = sync.run(cfg, analyze=True, log=_warn)
+            report = sync.run(cfg, analyze=analyze, log=_warn)
         except sync.LockHeld as exc:
             _warn(str(exc))
             return 1
@@ -500,7 +561,7 @@ def _sync(cfg, watch: bool, interval: int | None) -> int:
     try:
         while True:
             try:
-                report = sync.run(cfg, analyze=True, log=_warn)
+                report = sync.run(cfg, analyze=analyze, log=_warn)
                 _print_sync(report)
             except sync.LockHeld:
                 print("sync: another pass is running, skipping", flush=True)

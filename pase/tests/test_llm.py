@@ -23,6 +23,10 @@ VALID = json.dumps({
 
 
 class LLMTest(PaseTest):
+    def setUp(self):
+        super().setUp()
+        self.legacy_defaults()
+
     def prepare_queue(self):
         ds = self.claude_session()
         self.run_sync([ds])

@@ -56,6 +56,12 @@ class PaseTest(unittest.TestCase):
         self.cfg.hide_working = True
 
     # -- helpers -------------------------------------------------------
+    def legacy_defaults(self) -> None:
+        """Opt back into the pre-v2 session auto-flow for legacy coverage."""
+        self.cfg.sync_auto_items = True
+        self.cfg.only_checkpointed = False
+        self.cfg.max_rows = 100
+
     def connect(self) -> sqlite3.Connection:
         conn = db.open_db(self.cfg.db_path)
         self.addCleanup(conn.close)

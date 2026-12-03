@@ -15,6 +15,10 @@ from helpers import (
 
 
 class SyncTest(PaseTest):
+    def setUp(self):
+        super().setUp()
+        self.legacy_defaults()
+
     def queue_rows(self, conn):
         return conn.execute(
             "SELECT * FROM analysis_queue ORDER BY id"

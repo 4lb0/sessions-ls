@@ -23,6 +23,10 @@ class ConfigTest(PaseTest):
         self.assertEqual(cfg.max_digest_chars, 6000)
         self.assertFalse(cfg.no_llm)
         self.assertEqual(cfg.watch_interval, 120)
+        self.assertTrue(cfg.only_checkpointed)
+        self.assertEqual(cfg.max_rows, 5)
+        self.assertFalse(cfg.sync_auto_items)
+        self.assertFalse(cfg.sync_auto_analyze)
 
     def test_toml_shape_and_env_override(self):
         path = self.tmp / "config.toml"
@@ -36,8 +40,12 @@ class ConfigTest(PaseTest):
             "enabled = false\n"
             "[sync]\n"
             "watch_interval = 9\n"
+            "auto_items = true\n"
+            "auto_analyze = true\n"
             "[inbox]\n"
             "hide_working = false\n"
+            "only_checkpointed = false\n"
+            "max_rows = 3\n"
         )
         with mock.patch.dict(os.environ, {
             "PASE_LLM_MODEL": "",
@@ -55,6 +63,10 @@ class ConfigTest(PaseTest):
         self.assertTrue(cfg.no_llm)
         self.assertEqual(cfg.watch_interval, 9)
         self.assertFalse(cfg.hide_working)
+        self.assertTrue(cfg.sync_auto_items)
+        self.assertTrue(cfg.sync_auto_analyze)
+        self.assertFalse(cfg.only_checkpointed)
+        self.assertEqual(cfg.max_rows, 3)
 
         with mock.patch.dict(os.environ, {
             "PASE_LLM_MODEL": "env-model",
@@ -75,6 +87,19 @@ class ConfigTest(PaseTest):
     def test_db_env_override(self):
         cfg = config.load_config(self.tmp / "none.toml")
         self.assertEqual(str(cfg.db_path), os.environ["PASE_DB"])
+
+    def test_v2_env_overrides(self):
+        with mock.patch.dict(os.environ, {
+            "PASE_ONLY_CHECKPOINTED": "0",
+            "PASE_MAX_ROWS": "2",
+            "PASE_SYNC_AUTO_ITEMS": "1",
+            "PASE_SYNC_AUTO_ANALYZE": "1",
+        }):
+            cfg = config.load_config(self.tmp / "none.toml")
+        self.assertFalse(cfg.only_checkpointed)
+        self.assertEqual(cfg.max_rows, 2)
+        self.assertTrue(cfg.sync_auto_items)
+        self.assertTrue(cfg.sync_auto_analyze)
 
     def test_wrong_typed_values_raise_config_error(self):
         cases = [

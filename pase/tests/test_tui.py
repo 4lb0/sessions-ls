@@ -1,4 +1,4 @@
-"""Tests for the optional full-screen TUI (pure logic, CLI and a pty smoke)."""
+"""Tests for the sessions-ls-style return-view TUI."""
 
 from __future__ import annotations
 
@@ -13,8 +13,8 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from pase import analysis, cli, db, inbox, tui
-from pase.models import SnapshotData
+from pase import checkpoint, cli, db, inbox, tui
+from pase import config as pase_config
 
 from helpers import PaseTest
 
@@ -34,26 +34,71 @@ def make_view(
     project: str = "pase",
     why: str = "Fix the login bug",
     next_action: str = "run pytest -q",
+    done: str = "",
+    remaining: str = "",
     classification: str = "incomplete",
-    unanalyzed: bool = False,
     unclear: bool = False,
+    blocked: bool = False,
+    legacy: bool = False,
+    stale: bool = False,
+    dirty: bool = False,
     age: str = "5m",
+    checkpoint_at: int | None = 1_700_000_000,
     last_activity: float | None = None,
     statuses: tuple[str, ...] = ("awaiting",),
+    sessions: list | None = None,
+    git: dict | None = None,
 ) -> dict:
+    if legacy:
+        checkpoint_at = None
+    if blocked:
+        glyph, kind = "!", "blocked"
+    elif legacy:
+        glyph, kind = "?", "legacy"
+    elif stale:
+        glyph, kind = "○", "stale"
+    else:
+        glyph, kind = "●", "active"
+    badges = []
+    if blocked:
+        badges.append("[blocked]")
+    if unclear:
+        badges.append("[unclear]")
+    if legacy:
+        badges.append("[legacy]")
+    if stale:
+        badges.append("[stale]")
     return {
-        "item": {"id": item_id},
+        "item": {"id": item_id, "status": "active"},
         "project": project,
+        "cwd": "/tmp/" + project,
         "why": why,
         "next_action": next_action,
+        "done": done,
+        "decisions": "",
+        "remaining": remaining,
         "classification": classification,
-        "unanalyzed": unanalyzed,
+        "unanalyzed": False,
         "unclear": unclear,
+        "blocked": blocked,
+        "legacy": legacy,
+        "stale": stale,
+        "dirty": dirty,
+        "glyph": glyph,
+        "glyph_kind": kind,
+        "badges": badges,
         "age": age,
+        "checkpoint_at": checkpoint_at,
         "last_activity": (
             last_activity if last_activity is not None else time.time() - 300
         ),
         "statuses": list(statuses),
+        "sessions": sessions if sessions is not None else [],
+        "git": git if git is not None else {
+            "available": True, "branch": "main", "dirty": dirty,
+            "status_short": " M app.py" if dirty else "", "ahead": 0,
+            "behind": 0, "reason": "",
+        },
     }
 
 
@@ -227,7 +272,6 @@ class StateTest(unittest.TestCase):
         self.state.set_views(self.views + [make_view("w_ddd444")])
         self.assertEqual(self.state.selected_id(), "w_bbb222")
         self.assertEqual(self.state.cursor, 1)
-        # w_bbb222 disappears: the old index is clamped into the new list.
         self.state.set_views([self.views[0], self.views[2]])
         self.assertEqual(self.state.selected_id(), "w_ccc333")
 
@@ -249,11 +293,37 @@ class StateTest(unittest.TestCase):
         app.handle("quit")
         self.assertFalse(app.running)
 
+    def test_enter_resumes_and_r_opens_detail(self):
+        app = tui.PaseTui(None, mock.Mock(color=False))
+        app.state.set_views([make_view()])
+        with mock.patch("pase.tui.inbox.render_resume", return_value="R"), \
+                mock.patch("pase.tui.inbox.render_show", return_value="D"):
+            app.handle("enter")
+            self.assertEqual(app.state.mode, "resume")
+            app.handle("esc")
+            self.assertEqual(app.state.mode, "list")
+            app.handle("r")
+            self.assertEqual(app.state.mode, "detail")
+
+    def test_toggle_all_flips_the_view(self):
+        self.state.toggle_all()
+        self.assertTrue(self.state.show_all)
+        self.state.toggle_all()
+        self.assertFalse(self.state.show_all)
+
+    def test_preview_is_cached_until_cleared(self):
+        view = self.views[0]
+        self.state.preview(view, 80, False, 8)
+        key = ("w_aaa111", 80)
+        self.assertIn(key, self.state.preview_cache)
+        self.state.clear_cache()
+        self.assertNotIn(key, self.state.preview_cache)
+
     def test_refresh_failure_is_a_status_message(self):
         state = self.state
         with mock.patch("pase.tui.inbox.list_views",
                         side_effect=RuntimeError("db gone")):
-            self.assertFalse(state.refresh(None, None))
+            self.assertFalse(state.refresh(None, mock.Mock(max_rows=5)))
         self.assertIn("refresh failed", state.message)
         self.assertIn("db gone", state.message)
 
@@ -270,130 +340,154 @@ class StateTest(unittest.TestCase):
 
 
 class RowTest(unittest.TestCase):
-    def test_rows_fit_and_show_metadata_at_wide_width(self):
+    def test_one_line_fits_and_shows_the_visual_language(self):
         view = make_view(
             why="Fix the login bug " + "漢" * 80,
-            next_action="run pytest -q tests/test_auth.py",
             project="project-with-a-long-name",
+            blocked=True,
         )
-        lines = tui.render_row(view, 100)
-        self.assertEqual(len(lines), 2)
-        for line in lines:
-            self.assertLessEqual(tui.cell_width(line), 99)
-        self.assertTrue(lines[0].startswith(" "))
-        self.assertIn("w_ab12cd", lines[0])
-        self.assertIn("[incomplete]", lines[0])
-        self.assertIn("5m", lines[0])
-        self.assertIn("→", lines[1])
-        self.assertIn("run pytest", lines[1])
-        self.assertIn("…", lines[1])
+        line = tui.render_row(view, 100, index=0)
+        self.assertLessEqual(tui.cell_width(line), 99)
+        self.assertTrue(line.startswith(" 1 "))
+        self.assertIn("w_ab12cd", line)
+        self.assertIn("!", line)
+        self.assertIn("[blocked]", line)
+        self.assertIn("5m", line)
+        self.assertIn("Fix the login bug", line)
 
-    def test_narrow_width_drops_age_and_badge_before_goal(self):
-        view = make_view(why="Keep this goal", project="pase")
-        narrow = tui.render_row(view, 40)  # budget 39
-        self.assertNotIn("[incomplete]", narrow[0])
-        self.assertNotIn("5m", narrow[0])
-        self.assertIn("Keep this goal", narrow[1])
-        for line in narrow:
-            self.assertLessEqual(tui.cell_width(line), 39)
+    def test_narrow_width_drops_badges_age_then_keeps_why(self):
+        view = make_view(why="Keep this goal", project="pase", blocked=True)
+        narrow = tui.render_row(view, 40)
+        self.assertNotIn("[blocked]", narrow)
+        self.assertNotIn("5m", narrow)
+        self.assertIn("Keep this goal", narrow)
+        self.assertLessEqual(tui.cell_width(narrow), 39)
 
-        medium = tui.render_row(view, 50)  # budget 49: badge, no age
-        self.assertIn("[incomplete]", medium[0])
-        self.assertNotIn("5m", medium[0])
+        medium = tui.render_row(view, 60)  # age, still no badges
+        self.assertIn("5m", medium)
+        self.assertNotIn("[blocked]", medium)
 
-        wide = tui.render_row(view, 60)  # budget 59: age returns
-        self.assertIn("5m", wide[0])
+        wide = tui.render_row(view, 80)  # badges return
+        self.assertIn("[blocked]", wide)
 
     def test_selection_marker_and_no_ansi_without_color(self):
         view = make_view()
-        selected = tui.render_row(view, 80, selected=True, color=False)
-        unselected = tui.render_row(view, 80, selected=False, color=False)
-        self.assertTrue(selected[0].startswith(">"))
-        self.assertTrue(unselected[0].startswith(" "))
-        self.assertNotIn("\x1b", "".join(selected + unselected))
+        selected = tui.render_row(view, 80, selected=True, color=False, index=0)
+        unselected = tui.render_row(view, 80, selected=False, color=False, index=1)
+        self.assertTrue(selected.startswith(" 1 >"))
+        self.assertTrue(unselected.startswith(" 2  "))
+        self.assertNotIn("\x1b", selected + unselected)
 
     def test_color_selection_is_width_safe(self):
-        line = tui.render_row(make_view(), 80, selected=True, color=True)[0]
+        line = tui.render_row(make_view(), 80, selected=True, color=True)
         self.assertIn(tui.REVERSE, line)
         self.assertLessEqual(tui.cell_width(tui.strip_ansi(line)), 79)
 
-    def test_unanalyzed_and_unclear_badges(self):
-        view = make_view(unanalyzed=True, unclear=True)
-        header = tui.render_row(view, 100)[0]
-        self.assertIn("[unanalyzed]", header)
-        self.assertIn("[unclear]", header)
+    def test_badge_set_and_glyphs(self):
+        cases = [
+            (make_view(blocked=True), "!", "[blocked]"),
+            (make_view(unclear=True), "●", "[unclear]"),
+            (make_view(legacy=True), "?", "[legacy]"),
+            (make_view(stale=True), "○", "[stale]"),
+        ]
+        for view, glyph, badge in cases:
+            line = tui.render_row(view, 100, index=0)
+            self.assertIn(glyph, line)
+            self.assertIn(badge, line)
 
-    def test_badges_do_not_overflow_a_narrow_header(self):
+    def test_preview_contains_the_return_fields(self):
         view = make_view(
-            item_id="w_ab12cd", project="p", unanalyzed=True, unclear=True,
+            why="correr los tests", done="vitest instalado",
+            remaining="mock roto", next_action="arreglar el mock",
+            sessions=[{"key": "claude:abc", "status": "awaiting",
+                       "tmux_target": "dev:1.0"}],
         )
-        for width in (44, 46, 48):
-            header = tui.render_row(view, width)[0]
-            self.assertLessEqual(tui.cell_width(header), width - 1)
+        text = "\n".join(tui.render_preview(view, 100))
+        for expected in ("why", "correr los tests", "done", "vitest instalado",
+                         "git", "main", "remain", "mock roto", "next",
+                         "arreglar el mock", "claude:abc", "pase resume"):
+            self.assertIn(expected, text)
 
 
 class DrawTest(unittest.TestCase):
-    def _app(self, views=None) -> tui.PaseTui:
-        app = tui.PaseTui(None, mock.Mock(color=False))
+    def _app(self, views=None, width=100, height=24) -> tui.PaseTui:
+        app = tui.PaseTui(None, mock.Mock(color=False, max_rows=5))
         app.terminal = mock.Mock()
         app.state.set_views(views or [])
+        self._size = (width, height)
         return app
 
-    def _lines(self, app) -> list[str]:
+    def _draw(self, app) -> list[str]:
+        with mock.patch("pase.tui.terminal_size", return_value=self._size):
+            app.draw()
         text = app.terminal.write.call_args.args[0]
         return text.replace("\x1b[H", "").split("\r\n")
 
-    def test_list_frame_fits_and_never_uses_the_last_column(self):
-        app = self._app([make_view(why="Fix the login bug")])
-        with mock.patch("pase.tui.terminal_size", return_value=(100, 24)):
-            app.draw()
-        lines = self._lines(app)
+    def test_header_preview_and_footer(self):
+        app = self._app([make_view(why="Fix the login bug", dirty=True)])
+        lines = self._draw(app)
         text = "".join(lines)
-        self.assertIn("PASE", text)
+        self.assertIn("pase", text)
+        self.assertIn("1 item", text)
+        self.assertIn("1 dirty", text)
+        self.assertIn("updated", text)
         self.assertIn("Fix the login bug", text)
+        self.assertIn("pase resume", text)
+        self.assertIn("resume", lines[-1])
         for line in lines:
             self.assertLessEqual(tui.cell_width(tui.strip_ansi(line)), 99)
 
+    def test_empty_state_never_falls_back_to_sessions(self):
+        app = self._app()
+        text = "".join(self._draw(app))
+        self.assertIn("No checkpoints yet", text)
+        self.assertNotIn("Nothing needs attention", text)
+
     def test_too_small_terminal_shows_a_message_and_stays_in_bounds(self):
-        app = self._app([make_view()])
-        with mock.patch("pase.tui.terminal_size", return_value=(30, 20)):
-            app.draw()
-        lines = self._lines(app)
+        app = self._app([make_view()], width=30, height=20)
+        lines = self._draw(app)
         self.assertTrue(any("terminal too small" in line for line in lines))
         for line in lines:
             self.assertLessEqual(tui.cell_width(tui.strip_ansi(line)), 29)
 
     def test_colored_frame_is_still_width_safe(self):
-        app = self._app([make_view()])
+        app = self._app([make_view(blocked=True)])
         app.color = True
-        with mock.patch("pase.tui.terminal_size", return_value=(100, 24)):
-            app.draw()
+        lines = self._draw(app)
         text = app.terminal.write.call_args.args[0]
         self.assertIn("\x1b[1m", text)   # bold title
         self.assertIn(tui.REVERSE, text)  # selected row
-        for line in self._lines(app):
+        for line in lines:
             self.assertLessEqual(tui.cell_width(tui.strip_ansi(line)), 99)
 
-    def test_empty_inbox_message(self):
-        app = self._app()
-        with mock.patch("pase.tui.terminal_size", return_value=(100, 24)):
-            app.draw()
-        self.assertIn("Nothing needs attention", "".join(self._lines(app)))
+    def test_narrow_terminal_drops_badges_and_preview(self):
+        app = self._app([make_view(why="Fix the login bug", blocked=True)],
+                        width=50, height=20)
+        lines = self._draw(app)
+        text = "".join(lines)
+        self.assertNotIn("[blocked]", text)
+        self.assertNotIn("pase resume", text)
+        self.assertIn("Fix the login bug", text)
+        for line in lines:
+            self.assertLessEqual(tui.cell_width(tui.strip_ansi(line)), 49)
 
     def test_help_overlay_is_drawn(self):
         app = self._app([make_view()])
         app.state.mode = "help"
-        with mock.patch("pase.tui.terminal_size", return_value=(100, 30)):
-            app.draw()
-        text = "".join(self._lines(app))
+        text = "".join(self._draw(app))
         self.assertIn("keys", text)
         self.assertIn("copy the continuation prompt", text)
 
 
 class IntegrationTest(PaseTest):
-    def add_item(self, conn, key: str = "claude:tui",
-                 why: str = "goal for the tui",
-                 status: str = "awaiting") -> str:
+    def _checkpoint(self, conn, next_action="run the tests", why="goal for the tui",
+                    now_ts=None, blocked=False, project_path=None):
+        return checkpoint.record(
+            conn, self.cfg, next_action, why=why, blocked=blocked,
+            project_path=project_path or str(self.tmp), now_ts=now_ts,
+        )["id"]
+
+    def _legacy_item(self, conn, key="claude:legacy"):
         item = db.create_work_item(conn)
         kind, session_id = key.split(":", 1)
         now = int(time.time())
@@ -401,31 +495,21 @@ class IntegrationTest(PaseTest):
             "INSERT INTO sessions (key, kind, session_id, work_item_id, name, "
             "cwd, project, status, tmux_target, confirmed, last_activity, "
             "last_seen, detached, analyzed_upto, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, 'test', ?, 'proj', ?, 'dev:1.0', 1, ?, ?, "
-            "0, 1, ?, ?)",
-            (key, kind, session_id, item, str(self.tmp), status,
-             now, now, now, now),
-        )
-        analysis.insert_snapshot(
-            conn, item, key,
-            SnapshotData(
-                why_goal=why, done="did things", decisions="",
-                remaining="still cooking", next_action="run the tests",
-                classification="incomplete", source="llm",
-            ),
+            "VALUES (?, ?, ?, ?, 'test', ?, 'proj', 'awaiting', 'dev:1.0', 1, "
+            "?, ?, 0, 1, ?, ?)",
+            (key, kind, session_id, item, str(self.tmp), now, now, now, now),
         )
         conn.commit()
         return item
 
     def test_detail_and_resume_render_from_temp_db(self):
         conn = self.connect()
-        item = self.add_item(conn)
+        item = self._checkpoint(conn, why="goal for the tui")
         state = tui.TuiState()
         state.refresh(conn, self.cfg)
         self.assertEqual(state.views[0]["item"]["id"], item)
 
         state.open_detail(conn, self.cfg)
-        self.assertEqual(state.mode, "detail")
         detail = state.current_document(conn, self.cfg)
         self.assertIn("Why & Goal", detail)
         self.assertIn("goal for the tui", detail)
@@ -443,7 +527,7 @@ class IntegrationTest(PaseTest):
 
     def test_live_git_runs_once_until_cache_is_cleared(self):
         conn = self.connect()
-        self.add_item(conn)
+        self._checkpoint(conn)
         state = tui.TuiState()
         state.refresh(conn, self.cfg)
         with mock.patch("pase.tui.inbox.render_show",
@@ -460,7 +544,7 @@ class IntegrationTest(PaseTest):
 
     def test_broken_render_is_reported_and_tui_keeps_going(self):
         conn = self.connect()
-        self.add_item(conn)
+        self._checkpoint(conn)
         state = tui.TuiState()
         state.refresh(conn, self.cfg)
         with mock.patch("pase.tui.inbox.render_show",
@@ -475,7 +559,7 @@ class IntegrationTest(PaseTest):
 
     def test_copy_uses_the_continuation_prompt(self):
         conn = self.connect()
-        self.add_item(conn)
+        self._checkpoint(conn, why="goal for the tui")
         state = tui.TuiState()
         state.refresh(conn, self.cfg)
         with mock.patch("pase.tui.inbox.copy_text",
@@ -493,12 +577,12 @@ class IntegrationTest(PaseTest):
 
     def test_sync_from_the_tui_is_deterministic_and_refreshes(self):
         conn = self.connect()
-        self.add_item(conn)
+        self._checkpoint(conn)
         app = tui.PaseTui(conn, self.cfg)
         app.state.refresh(conn, self.cfg)
         report = {
             "discovered": 1, "new": 0, "events": 2, "queued": 0,
-            "analysis": {}, "errors": [],
+            "new_items": 0, "analysis": {}, "errors": [],
         }
         with mock.patch.object(app, "draw"), \
                 mock.patch("pase.tui.sync.run", return_value=report) as run:
@@ -517,6 +601,32 @@ class IntegrationTest(PaseTest):
             app.handle("S")
         self.assertIn("sync skipped", app.state.message)
         self.assertIn("already running", app.state.message)
+
+    def test_all_toggle_shows_legacy_items(self):
+        conn = self.connect()
+        checkpoint_id = self._checkpoint(conn)
+        legacy_id = self._legacy_item(conn)
+        state = tui.TuiState()
+        state.refresh(conn, self.cfg)
+        self.assertEqual([v["item"]["id"] for v in state.views], [checkpoint_id])
+        state.toggle_all()
+        state.refresh(conn, self.cfg)
+        ids = [v["item"]["id"] for v in state.views]
+        self.assertIn(checkpoint_id, ids)
+        self.assertIn(legacy_id, ids)
+
+    def test_default_view_is_capped_at_five(self):
+        conn = self.connect()
+        for i in range(7):
+            path = self.tmp / f"proj{i}"
+            path.mkdir()
+            self._checkpoint(
+                conn, next_action=f"step {i}", now_ts=1000 + i,
+                project_path=str(path),
+            )
+        state = tui.TuiState()
+        state.refresh(conn, self.cfg)
+        self.assertEqual(len(state.views), 5)
 
 
 class CliTest(PaseTest):
@@ -564,7 +674,7 @@ class CliTest(PaseTest):
 
 @unittest.skipUnless(pty is not None, "pty is unavailable on this platform")
 class PtySmokeTest(PaseTest):
-    """One end-to-end smoke run: alt screen in, q, alt screen out."""
+    """End-to-end smoke: alt screen in, list + preview, keys, alt screen out."""
 
     def _read_until(self, master, proc, marker: bytes, deadline: float) -> bytes:
         data = b""
@@ -585,6 +695,19 @@ class PtySmokeTest(PaseTest):
                 break
             data += chunk
         return data
+
+    def _seed(self, path: Path) -> None:
+        cfg = pase_config.load_config()
+        conn = db.open_db(path)
+        try:
+            checkpoint.record(
+                conn, cfg, "arreglar el mock de auth",
+                why="correr los tests del front",
+                done="vitest instalado", remaining="mock roto",
+                project_path=str(self.tmp), now_ts=1_700_000_000,
+            )
+        finally:
+            conn.close()
 
     def _spawn(self):
         try:
@@ -612,6 +735,8 @@ class PtySmokeTest(PaseTest):
             "NO_COLOR": "1",
             "TERM": "xterm-256color",
         })
+        # Seed the same DB the child will open.
+        self._seed(self.tmp / "pty-state.db")
         proc = subprocess.Popen(
             [sys.executable, "-m", "pase", "tui"],
             cwd=REPO, stdin=slave, stdout=slave, stderr=slave,
@@ -620,14 +745,17 @@ class PtySmokeTest(PaseTest):
         os.close(slave)
         return master, proc
 
-    def _run_and_read(self, key: bytes) -> tuple[int, str]:
+    def _run_and_read(self, keys: bytes) -> tuple[int, str]:
         master, proc = self._spawn()
         output = b""
         try:
             output += self._read_until(
                 master, proc, b"\x1b[?1049h", time.time() + 10
             )
-            os.write(master, key)
+            output += self._read_until(
+                master, proc, b"pase resume", time.time() + 10
+            )
+            os.write(master, keys)
             output += self._read_until(
                 master, proc, b"\x1b[?1049l", time.time() + 10
             )
@@ -642,12 +770,13 @@ class PtySmokeTest(PaseTest):
             os.close(master)
         return code, output.decode("utf-8", "replace")
 
-    def test_pty_opens_list_and_quits_cleanly(self):
-        code, text = self._run_and_read(b"q")
+    def test_pty_lists_previews_filters_resumes_and_quits(self):
+        code, text = self._run_and_read(b"j/fix\r\r\x1bq")
         self.assertEqual(code, 0, text)
         self.assertIn("\x1b[?1049h", text)
         self.assertIn("\x1b[?1049l", text)
-        self.assertIn("PASE", text)
+        self.assertIn("pase resume", text)
+        self.assertIn("correr los tests del front", text)
         self.assertNotIn("Traceback", text)
 
     def test_pty_ctrl_c_restores_the_alt_screen(self):

@@ -100,17 +100,27 @@ def lock_path(cfg) -> Path:
 
 def run(
     cfg,
-    analyze: bool = True,
+    analyze: bool | None = None,
     discover=None,
     now_ts: int | None = None,
     log=None,
 ) -> dict:
-    """Run one reconciliation pass. Raises only on lock contention."""
+    """Run one reconciliation pass. Raises only on lock contention.
+
+    By default this is deterministic: it discovers sessions and ingests new
+    transcript deltas so ``resume`` has real refs, but it does not create work
+    items and does not call the LLM. Pass ``analyze=True`` or set
+    ``[sync] auto_analyze = true`` to opt into the analysis queue.
+    """
     log = log or (lambda *_: None)
+    if analyze is None:
+        analyze = bool(getattr(cfg, "sync_auto_analyze", False))
+    auto_items = bool(getattr(cfg, "sync_auto_items", False))
     now = now_ts if now_ts is not None else int(time.time())
     report = {
         "discovered": 0,
         "new": 0,
+        "new_items": 0,
         "updated": 0,
         "detached": 0,
         "events": 0,
@@ -136,7 +146,7 @@ def run(
             seen: set[str] = set()
             for ds in discovered:
                 try:
-                    changed, was_new, ingested = _upsert_and_ingest(
+                    changed, was_new, ingested, made_item = _upsert_and_ingest(
                         conn, cfg, ds, now, log
                     )
                 except Exception as exc:  # isolate the broken session
@@ -145,6 +155,7 @@ def run(
                     continue
                 seen.add(ds.key)
                 report["new" if was_new else "updated"] += 1
+                report["new_items"] += int(made_item)
                 report["events"] += ingested
                 if changed:
                     report["queued"] += 1
@@ -191,17 +202,25 @@ def _discover(cfg, discover, report: dict, log) -> list[DiscoveredSession] | Non
         return None
 
 
-def _upsert_and_ingest(conn, cfg, ds: DiscoveredSession, now: int, log) -> tuple[bool, bool, int]:
-    """Upsert one discovered session. Returns (needs_analysis, is_new, events)."""
+def _upsert_and_ingest(conn, cfg, ds: DiscoveredSession, now: int, log) -> tuple[bool, bool, int, bool]:
+    """Upsert one discovered session.
+
+    Returns ``(needs_analysis, is_new, events, created_item)``.
+    """
+    auto_items = bool(getattr(cfg, "sync_auto_items", False))
     row = conn.execute(
         "SELECT * FROM sessions WHERE key=?", (ds.key,)
     ).fetchone()
     prev_status = row["status"] if row is not None else None
     was_new = row is None
+    made_item = False
 
     project = ds.project or (os.path.basename(ds.cwd.rstrip("/")) if ds.cwd else "")
-    if was_new:
+    item_id = row["work_item_id"] if row is not None else None
+    if auto_items and not item_id:
         item_id = db.create_work_item(conn, now_ts=now)
+        made_item = True
+    if was_new:
         conn.execute(
             "INSERT INTO sessions (key, kind, session_id, work_item_id, name, "
             "cwd, project, tmux_target, tmux_pane, status, confirmed, "
@@ -221,13 +240,13 @@ def _upsert_and_ingest(conn, cfg, ds: DiscoveredSession, now: int, log) -> tuple
             "UPDATE sessions SET name=?, cwd=?, project=?, tmux_target=?, "
             "tmux_pane=?, status=?, confirmed=?, transcript_kind=?, "
             "transcript_path=?, last_activity=COALESCE(?, last_activity), "
-            "last_seen=?, detached=0, updated_at=? WHERE key=?",
+            "last_seen=?, detached=0, updated_at=?, work_item_id=? WHERE key=?",
             (
                 ds.name, ds.cwd, project, ds.tmux_target, ds.tmux_pane,
                 ds.status, int(ds.confirmed), ds.transcript_kind,
                 ds.transcript_path,
                 int(ds.last_activity) if ds.last_activity else None,
-                now, now, ds.key,
+                now, now, item_id, ds.key,
             ),
         )
     conn.commit()
@@ -236,10 +255,12 @@ def _upsert_and_ingest(conn, cfg, ds: DiscoveredSession, now: int, log) -> tuple
     ingested = _ingest(conn, cfg, ds, log)
     max_event = _max_event_id(conn, ds.key)
 
-    item = conn.execute(
-        "SELECT status, merged_into FROM work_items WHERE id=?",
-        (row["work_item_id"],),
-    ).fetchone()
+    item = None
+    if row["work_item_id"]:
+        item = conn.execute(
+            "SELECT status, merged_into FROM work_items WHERE id=?",
+            (row["work_item_id"],),
+        ).fetchone()
     item_open = (
         item is not None and item["status"] == "active" and not item["merged_into"]
     )
@@ -258,15 +279,15 @@ def _upsert_and_ingest(conn, cfg, ds: DiscoveredSession, now: int, log) -> tuple
         analysis.enqueue(
             conn, ds.key, row["work_item_id"], reason, max_event, now_ts=now
         )
-    # Any session with events gets a deterministic snapshot, even if it never
-    # became ``awaiting``: a working session that later goes detached must not
-    # turn into a blank inbox row. The call is a cheap no-op when fresh and
-    # skips items that already have an LLM snapshot.
+    # Any session with events attached to an open item gets a deterministic
+    # snapshot, even if it never became ``awaiting``: a working session that
+    # later goes detached must not turn into a blank inbox row. With the v2
+    # defaults nothing is attached, so this is a no-op on the checkpoint path.
     if max_event > 0 and row["work_item_id"] and item_open:
         analysis.ensure_deterministic_snapshot(
             conn, cfg, ds.key, row["work_item_id"], max_event, now_ts=now
         )
-    return needs_analysis, was_new, ingested
+    return needs_analysis, was_new, ingested, made_item
 
 
 def _backfill_detached_snapshots(conn, cfg, now: int) -> None:
