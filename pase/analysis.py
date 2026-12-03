@@ -647,15 +647,24 @@ def preflight(cfg) -> None:
             raise LLMUnavailable(f"opencode CLI not found: {binary}")
 
 
-def _chat(cfg, messages: list[dict]) -> str:
-    """The one LLM entry point: dispatch to the configured backend."""
+def _chat(cfg, messages: list[dict], schema=SNAPSHOT_SCHEMA,
+          schema_name: str = "snapshot") -> str:
+    """The one LLM entry point: dispatch to the configured backend.
+
+    ``schema`` is the strict ``response_format`` used by OpenAI-compatible
+    backends. Pass ``None`` for a plain prose answer (the summary chunk pass).
+    """
     backend = _backend(cfg)
     if backend == "opencode":
-        return _chat_opencode(cfg, messages)
-    return _chat_openai(cfg, messages, backend)
+        return _chat_opencode(cfg, messages, json_mode=schema is not None)
+    return _chat_openai(
+        cfg, messages, backend, schema=schema, schema_name=schema_name
+    )
 
 
-def _chat_openai(cfg, messages: list[dict], backend: str) -> str:
+def _chat_openai(cfg, messages: list[dict], backend: str,
+                 schema=SNAPSHOT_SCHEMA,
+                 schema_name: str = "snapshot") -> str:
     if backend == "deepseek" and not _api_key(cfg):
         env_name = (
             getattr(cfg, "llm_api_key_env", "") or "DEEPSEEK_API_KEY"
@@ -669,15 +678,16 @@ def _chat_openai(cfg, messages: list[dict], backend: str) -> str:
         "messages": messages,
         "temperature": 0,
         "stream": False,
-        "response_format": {
+    }
+    if schema is not None:
+        payload["response_format"] = {
             "type": "json_schema",
             "json_schema": {
-                "name": "snapshot",
+                "name": schema_name,
                 "strict": True,
-                "schema": SNAPSHOT_SCHEMA,
+                "schema": schema,
             },
-        },
-    }
+        }
     raw = _post(cfg, url, payload)
     try:
         reply = json.loads(raw.decode("utf-8", "replace"))
@@ -693,13 +703,17 @@ def _chat_openai(cfg, messages: list[dict], backend: str) -> str:
     return content
 
 
-def _chat_opencode(cfg, messages: list[dict]) -> str:
+def _chat_opencode(cfg, messages: list[dict], json_mode: bool = True) -> str:
     """Run the OpenCode CLI and concatenate its JSONL text parts.
 
     ``--archived`` keeps the run out of the user's session lists. PASE never
     reads OpenCode's auth files or database: authentication is the CLI's job.
     """
-    prompt = OPENCODE_DIRECTIVE + "\n\n" + "\n\n".join(
+    directive = (
+        OPENCODE_DIRECTIVE if json_mode
+        else "Do not use tools. Return only the requested plain text."
+    )
+    prompt = directive + "\n\n" + "\n\n".join(
         str(message.get("content") or "")
         for message in messages if message.get("content")
     )
@@ -856,12 +870,14 @@ def _canonical(text: str) -> str:
     return " ".join(text.split()).casefold().strip(" .:;,-*\"'")
 
 
-def coerce_text(value, field: str | None = None) -> str:
+def coerce_text(value, field: str | None = None,
+                limit: int = 1000) -> str:
     """Normalize a small model's literal output into one clean string.
 
     Arrays are joined with ``; ``, booleans and placeholder words collapse to
     an empty string (a bare "Yes" is not progress), ANSI/control characters are
-    stripped, template echoes are rejected, and every field is capped.
+    stripped, template echoes are rejected, and every field is capped at
+    ``limit`` (default 1000).
     """
     if value is None:
         return ""
@@ -870,15 +886,15 @@ def coerce_text(value, field: str | None = None) -> str:
     if isinstance(value, (int, float)):
         return str(value)
     if isinstance(value, list):
-        parts = [coerce_text(item, field) for item in value]
-        return "; ".join(part for part in parts if part)[:1000]
+        parts = [coerce_text(item, field, limit) for item in value]
+        return "; ".join(part for part in parts if part)[:limit]
     if isinstance(value, dict):
         parts = []
         for key, item in value.items():
             text = coerce_text(item)
             if text:
                 parts.append(f"{key}: {text}")
-        return "; ".join(parts)[:1000]
+        return "; ".join(parts)[:limit]
     if not isinstance(value, str):
         return ""
     text = clean_text(value, 4000)
@@ -887,7 +903,7 @@ def coerce_text(value, field: str | None = None) -> str:
         return ""
     if field and canonical in {field, field.replace("_", " ")}:
         return ""
-    return text[:1000]
+    return text[:limit]
 
 
 def coerce_bool(value) -> bool:

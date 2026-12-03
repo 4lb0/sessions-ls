@@ -29,6 +29,21 @@ class ConfigTest(PaseTest):
         self.assertFalse(cfg.sync_auto_analyze)
         self.assertTrue(cfg.live_auto_analyze)
         self.assertTrue(cfg.live_auto_analyze_working)
+        self.assertEqual(cfg.live_summary_batch, 5)
+
+    def test_live_summary_batch_config_and_env(self):
+        path = self.tmp / "live.toml"
+        path.write_text("[live]\nsummary_batch = 3\n")
+        cfg = config.load_config(path)
+        self.assertEqual(cfg.live_summary_batch, 3)
+
+        with mock.patch.dict(os.environ, {"PASE_LIVE_SUMMARY_BATCH": "7"}):
+            cfg = config.load_config(path)
+        self.assertEqual(cfg.live_summary_batch, 7)
+
+        path.write_text("[live]\nsummary_batch = 0\n")
+        cfg = config.load_config(path)
+        self.assertEqual(cfg.live_summary_batch, 1)
 
     def test_live_auto_analyze_config_and_env(self):
         path = self.tmp / "live.toml"

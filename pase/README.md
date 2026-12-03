@@ -16,20 +16,26 @@ That deliberate checkpoint is the only thing that creates a work item.
 
 `sl` (sessions-ls) is the navigator. **The default `pase` view is an expanded
 `sl` list**: exactly the live sessions `sl` shows, in the same order and with
-the same status/name/age, plus `why` (first prompt), `last` (latest assistant
-or tool line) and `next` (checkpoint, then cached brief, else
-`[unanalyzed]`). `pase returns` is the deliberately short checkpoint return
-list (at most five items) with the one next action, so coming back after hours
-or days costs one glance, not a transcript read.
+the same status/name/age, plus a conversation-only summary: a human title, one
+line of What, and a close recommendation (`[close]` / `[keep]`). Sessions with
+no summary yet show `[unsummarized]` and a deterministic What; `question` and
+`approval` sessions are pinned first with `[needs you]`. `pase show <session>`
+prints the full What / Story / Close / Next note. `pase returns` remains the
+deliberately short checkpoint return list (at most five items) with the one next
+action, so coming back after hours or days costs one glance, not a transcript
+read.
 
 Sessions are evidence, never the source of an item. `pase sync` discovers
 Claude Code / OpenCode sessions and ingests transcript deltas so the live view,
 `show` and `resume` have real refs; it does not create items and does not call
-the model by default. Git is ground truth for done/dirty. The LLM remains
-available as optional polish (`pase analyze`, `pase sync --analyze`,
+the model by default. Git is ground truth for done/dirty in the return model,
+but **git is not shown as summary evidence**: summaries are written from the
+user + assistant conversation only. The LLM remains optional polish
+(`pase summarize` / its `pase analyze` alias, `pase sync --analyze`,
 `analyze_on_invocation`), never on the checkpoint path.
 
-The five-field snapshot is still what `show` and `resume` render:
+The five-field snapshot is still what `resume` and `show <work-item>` render
+(a live session's `show` renders the summary instead):
 
 1. **Why & Goal** — original intent + objective
 2. **Done** — verified progress (git, not the agent's claim)
@@ -75,7 +81,7 @@ pase checkpoint "<next action>" [--why TEXT] [--done TEXT] [--remaining TEXT]
                                 [--blocked] [--session REF] [--project PATH]
 pase                       # live expanded list: exactly the sessions sl shows
 pase --json                # the same live list as JSON
-pase show <session-or-id>  # full expansion (why, events, brief, git) or item
+pase show <session-or-id>  # full summary (What/Story/Close/Next) or work item
 pase returns               # checkpoint return view: at most five items
 pase returns --all         # every active item, including legacy/analysis
 pase returns --json        # the same return view as JSON
@@ -89,8 +95,9 @@ pase unlink <session>
 pase merge <source> <target>
 pase split <id> <session>
 pase sync [--analyze] [--watch] [--interval N]
-pase analyze [--backend ollama|deepseek|opencode] [--model M] [--session REF]
-             [--pending] [--all] [--save] [--json] [--timeout S]
+pase summarize [--backend ollama|deepseek|opencode] [--model M] [--session REF]
+               [--pending] [--all] [--json] [--timeout S]
+pase analyze ...           # alias for `pase summarize` (kept for muscle memory)
 pase tui                   # optional full-screen live/returns view (needs a TTY)
 ```
 
@@ -121,30 +128,36 @@ Session references are `kind:session_id` (`claude:uuid`,
 ### Live expanded view (default `pase`)
 
 `pase` calls `sessions-ls --json` and prints one compact block per live session,
-in exactly `sl`'s order and with its status/name/age. If discovery fails it
-falls back to the DB's non-detached sessions. Each block has:
+in `sl`'s order and with its status/name/age. `question` and `approval`
+sessions are pinned to the top with `[needs you]`; everything else keeps
+`sessions-ls` order. If discovery fails it falls back to the DB's non-detached
+sessions. Each block has:
 
 ```
-claude    izar         awaiting   2m  login bug
-  why: Fix the login bug in src/auth.py and add a regression test
-  last: assistant: Found the inverted session check. Test added. (2m)
-  next: Run pytest tests/test_auth.py  [analyzed]
-  git: main 2 changed
+claude    izar       awaiting  2m  Landing page deploy  [keep]
+  what: You were turning the 22 landings into iz.ar apps with custom domains.
 ```
 
-- `why` — the first user prompt, cleaned and truncated.
-- `last` — the latest assistant natural-language event, else the latest tool
-  summary; labelled `assistant:` / `tool:` and aged.
-- `next` — the latest user checkpoint's next action for the session, else the
-  cached LLM brief's next action, else `-`.
-- `git` — branch + dirty marker when the cwd is a repo.
-- Badges: `[checkpoint]`, `[analyzed]`, `[unanalyzed]`, `[stale]` (the brief is
-  older than the latest stored event).
+- **title** — the human title written by the summary; the original agent title
+  is the fallback while a session is unsummarized.
+- **what** — one line of the summary's What. While unsummarized, this is the
+  deterministic first-user prompt (`why`).
+- **close badge** — `[close]` (`safe_to_close`), `[keep]` (`keep_open`) or
+  `[needs you]` (a blocked question/approval). `[unsummarized]` marks a live
+  session with no cached summary; `[stale]` marks one whose stored events are
+  newer than the summary (it is not regenerated automatically).
+- The full **What / Story / Close / Next** note lives in `pase show <session>`.
 
-The view is read-only: it never creates work items. New discovered sessions are
-upserted and their transcript deltas ingested by the normal pre-command sync.
-`pase --json` emits the same list (`source`, `count`, `sessions` with `why`,
-`last`, `next_action`, `git`, `badges`, `recent`).
+Summaries are conversation-only: user + assistant prose, with tools, command
+output, file contents, base64, ANSI and git excluded from both the digest and
+the prompt. A summary never creates a work item and is never treated as
+completion: it recommends a close, the user decides.
+
+The view is read-only. New discovered sessions are upserted and their transcript
+deltas ingested by the normal pre-command sync. `pase --json` emits the same
+list (`source`, `count`, `sessions` with `title`, `what`, `story`,
+`close_verdict`, `close_reason`, `next_action`, `summary`, `badges`, plus the
+deterministic `why`/`last` fallback and git state for scripts).
 
 ### Return view (`pase returns`)
 
@@ -201,23 +214,23 @@ It opens on the **live** tab (the same sessions as `sl`), with a preview pane.
 back. The layout is:
 
 ```
-pase   live · 2 sessions · 1 working · 1 awaiting · analyzing 1/2   updated 12:03:04
+pase   live · 2 sessions · 1 working · 1 awaiting · summarizing 1/5 · izar · login   updated 12:03:04
 ────────────────────────────────────────────────────────────────────
- 1 ❯ ○ awaiting  claude   2m  login    Fix the login bug
- 2   ⠋ working   opencode 3m  release  Write the release notes
+ 1 ❯ ○ awaiting  claude   2m  izar     Landing page deploy       [keep]
+ 2   ⠋ working   opencode 3m  release  Write the release notes   [unsummarized]
 ────────────────────────────────────────────────────────────────────
-  claude:abc  login  awaiting  2m  [checkpoint] [analyzed]
-  why       Fix the login bug in src/auth.py
-  last      assistant: Found the inverted check. (2m)
-  next      Run pytest tests/test_auth.py
-  git       main 2 changed
+  claude:abc  izar  awaiting  2m  [keep]
+  what      You were turning the 22 landings into iz.ar apps.
+  story     You rolled them out one by one, validated 21 over HTTPS,
+            made ab.ar a redirect, and committed the report.
+  close     Not yet — sw.ar is unconfirmed and the 22-domain check has
+            not run.
+  next      tail sw-ar.log, finish the sw.ar deploy, then curl https://sw.ar/
   key       claude:abc
   transcript /home/me/.claude/projects/…/abc.jsonl
-  events
-    you       Fix the login bug in src/auth.py  2m
-    assistant Found the inverted check.        2m
+  tmux      dev:2.0
 ────────────────────────────────────────────────────────────────────
-  ↑↓/jk move   ⏎ jump   → detail   r analyze   Tab returns   / filter …
+  ↑↓/jk move   ⏎ jump   → detail   r summarize   Tab returns   / filter …
 ```
 
 Live glyphs follow `sl`: `⠋` working, `○` awaiting, `?` question, `!`
@@ -231,23 +244,27 @@ Colours: a live row/preview title uses the agent's colour (`opencode` cyan,
 `claude` magenta), the project and age are dim, and the status keeps its status
 colour. On the returns tab the preview/detail title is the neutral title colour,
 section labels are dim, and the next action is green when it came from a user
-checkpoint (normal for a brief). Badges keep their own colours. `NO_COLOR` and
-non-TTY output are ANSI-free and keep the same widths.
+checkpoint (normal for a summary). Close badges keep their own colours
+(`[close]` green, `[keep]` yellow, `[needs you]` red, `[stale]` dim).
+`NO_COLOR` and non-TTY output are ANSI-free and keep the same widths.
 
-**Automatic analysis.** On start (after the first frame) the TUI launches a
-daemon worker that fills the live view's missing/stale briefs, using its own DB
-connection and the shared `<state.db>.brief.lock`. Drawing and key handling are
-never blocked; the header shows `analyzing N/M` and the list refreshes as briefs
-land. A working session with no brief is analyzed once; a stale working session
-waits until it stops. `[live] auto_analyze` (default true) and
-`[live] auto_analyze_working` (default true) control this, and
-`pase analyze --pending` runs the same selection in the foreground. Automatic
-analysis never creates a work item.
+**Automatic summaries.** On start (after the first frame) the TUI launches a
+daemon worker that summarizes the five least recently active live sessions with
+no summary, using its own DB connection and the shared
+`<state.db>.brief.lock`. Drawing and key handling are never blocked; the header
+shows `summarizing 3/5 · <project> · <title>` and each row refreshes in place as
+its summary lands. `question`/`approval` sessions are never queued: they stay
+pinned first with `[needs you]`. Completed summaries are not re-run; a newer
+event only adds `[stale]`, and `r` re-summarizes the selected session. Reopening
+continues with the next batch. `[live] auto_analyze` (default true) and
+`[live] summary_batch` (default 5) control this; `pase summarize --pending`
+runs the same batch in the foreground. Automatic summaries never create a work
+item.
 
 The TUI is read-only with respect to work-item state: `done`, `dismiss` and
 `snooze` stay in the plain CLI. It can copy (the expansion on live, the
 continuation prompt on returns), run a deterministic `sync` (never the LLM),
-analyze the selected session (`r`), and jump to the tmux pane (`Enter`). The
+re-summarize the selected session (`r`), and jump to the tmux pane (`Enter`). The
 jump is deferred until after the alternate screen is restored, exactly like
 `sessions-ls`: `switch-client` + `select-window` + `select-pane` inside tmux,
 `attach-session` outside. A session with no pane leaves the TUI open with a
@@ -264,10 +281,10 @@ status message.
 | `→` / `l` | live/returns list: open the full detail |
 | `←` / `h` | detail/resume: back to the list · live list: no-op · returns list: switch to live |
 | `Esc` / `Backspace` | same as `←` in detail/resume (in the list, `Esc` quits) |
-| `r` | live: analyze the selected session and cache its brief · returns: full detail |
-| `c` | copy the live expansion, or the continuation prompt on returns (`pbcopy`/`wl-copy`/`xclip`/`xsel`) |
+| `r` | live: re-summarize the selected session · returns: full detail |
+| `c` | copy the live summary, or the continuation prompt on returns (`pbcopy`/`wl-copy`/`xclip`/`xsel`) |
 | `a` | returns tab: toggle `--all` (legacy/analysis items included) |
-| `R` | refresh the live list + briefs (fresh `sessions-ls`), or the return view + git |
+| `R` | refresh the live list + summaries (fresh `sessions-ls`), or the return view + git |
 | `S` | run `sync` with `analyze=False`, then refresh, showing a status line |
 | `?` | help overlay (`Esc`/`Enter` closes) |
 | `q` / `Esc` | quit (from the list) |
@@ -372,13 +389,17 @@ stored as events and never reach the model.
 
 Storage is SQLite without an ORM: `work_items`, append-only `snapshots`,
 `sessions`, `session_cursors`, `analysis_queue`, `user_actions`,
-`prompt_templates`, `events` (dedupe/digest input) and `session_briefs` (the
-live view's cached LLM brief, one row per session). The schema version lives in
-`meta`; init is idempotent. Schema v2 added `origin`, `cwd`, `project`,
-`checkpoint_at` and `blocked` to `work_items`; schema v3 adds `session_briefs`.
-An existing DB is migrated in place and its items keep `origin='session'`
-(legacy). A brief stores the five snapshot fields, classification, unclear,
-source, `upto_event_id` and `git_json`; it never creates a work item.
+`prompt_templates`, `events` (dedupe/digest input), `session_briefs` (legacy)
+and `session_summaries` (the live view's conversation-only handoff note, one
+row per session). The schema version lives in `meta`; init is idempotent.
+Schema v2 added `origin`, `cwd`, `project`, `checkpoint_at` and `blocked` to
+`work_items`; v3 added the legacy `session_briefs`; v4 adds
+`session_summaries`. An existing DB is migrated in place and its items keep
+`origin='session'` (legacy). A summary stores `title`, `what`, `story`,
+`close_verdict` (`safe_to_close` / `keep_open` / `needs_user`),
+`close_reason`, `next_action`, source, model, `upto_event_id`, `created_at`
+and `updated_at`; it never creates a work item. Older `session_briefs` rows
+stay readable but the live view no longer reads them.
 
 A checkpoint always writes a snapshot with `source='user'`; it is never
 overwritten by the model. If opt-in analysis is enabled and no model is
@@ -413,66 +434,63 @@ Decisions, Remaining, Next action, session refs (key, transcript path,
 `tmux switch-client -t …`) and a plain continuation prompt. It works for a
 checkpoint with no session attached. It never launches anything.
 
-## Explicit analysis: `pase analyze`
+## Session summaries: `pase summarize`
 
-`pase sync --analyze` works on the queued checkpoint path. `pase analyze` is
-the explicit counterpart for sessions that are *open right now*:
+`pase sync --analyze` works on the queued checkpoint path. `pase summarize`
+writes the conversation-only handoff note for sessions that are *open right
+now*; `pase analyze` is an alias:
 
 ```bash
-pase analyze                          # awaiting/question/approval/unknown
-pase analyze --pending                # exactly the live view's missing/stale briefs
-pase analyze --all                    # also sessions still working
-pase analyze --session claude:abc123  # exactly one tracked session
-pase analyze --json                   # machine-readable report
-pase analyze --backend deepseek       # per-run backend override
-pase analyze --backend opencode --model deepseek/deepseek-v4-pro
+pase summarize                        # 5 oldest pending live sessions
+pase summarize --pending              # same explicit batch (default)
+pase summarize --all                  # every pending session (no cap)
+pase summarize --session claude:abc123  # one session, even if cached
+pase summarize --json                 # machine-readable report
+pase summarize --backend deepseek     # per-run backend override
+pase summarize --backend opencode --model deepseek/deepseek-v4-pro
 ```
 
-Selection is read from the state DB after the usual opportunistic sync. The
-default includes live sessions whose status is `awaiting`, `question`,
-`approval` or `unknown`; `--all` adds `working`. `--session` resolves a live or
-detached tracked session by key, bare id or unique prefix. Sessions without a
-`session_id` are skipped with a warning. If nothing is selected the command
-prints `No open sessions to analyze.` and never calls the model. Use
-`--no-sync` to work only from what is already stored.
+Selection is read from the state DB after the usual opportunistic sync:
 
-`--pending` is the automatic path made explicit: it analyzes only the live
-sessions the view still needs — no `session_briefs` row, or a brief whose
-`upto_event_id` is older than the latest stored event — sequentially, with no
-work items, under the same `<state.db>.brief.lock` as the TUI worker. A
-`working` session with no brief is included once (`[live] auto_analyze_working`,
-default true); a stale `working` brief waits until the session stops. If the
-lock is held the command exits 0 without doing anything. This is the command to
-use from a detached worker or a timer.
+- **Pending** means live (non-detached) and no `session_summaries` row. Order is
+  least recent activity first (`COALESCE(last_activity, last_seen, 0) ASC`).
+- `question` and `approval` sessions are never queued: they are interactive
+  prompts. They can still be summarized by an explicit `--session`.
+- The default/`--pending` batch is `[live] summary_batch` (default 5);
+  `--all` is the explicit no-cap path. Reopening continues with the next batch.
+- Completed summaries are not re-run. A newer event marks one `[stale]` but does
+  not regenerate it; `--session` (or `r` in the TUI) refreshes exactly one.
+- If the shared `<state.db>.brief.lock` is held the command exits 0 without
+  doing anything.
 
-For each selected session it builds a bounded digest from the stored events,
-read-only git state, and the previous snapshot when the session is attached to
-an item, then runs the same analyst prompt/schema/coercion/retry path as sync.
-The plain report shows key, project, status, why, done, decisions, remaining,
-next action and classification. `--json` returns the same fields plus `cached`
-(and `error` for a failed session).
+For each session the digest is **user + assistant text only** (tools, tool
+results, commands, file contents, base64, ANSI and repeated boilerplate are
+dropped; the first user prompt and the recent tail are always kept). The budget
+is 24k chars, larger than the 6k tool-aware analysis digest; longer
+conversations are chunked at ~16k and map-reduced (chunk notes + the latest
+messages), with a cap of six chunks and an explicit truncation note. The prompt
+asks for strict JSON: `title`, `what`, `story`, `close_verdict`,
+`close_reason`, `next_action`. Close is conservative: `safe_to_close` only
+survives if the conversation clearly ended with a complete assistant conclusion;
+otherwise it is `keep_open` with one next step. No tools and no git are in the
+prompt or the evidence.
 
-The result is always written to `session_briefs` (one row per session) and the
-live view reads it immediately:
+The result is always written to `session_summaries` (one row per session) and
+the live view reads it immediately:
 
 - **No work item is ever created** and no snapshot is written on this path.
-- A checkpointed session is **not** overwritten; the brief is still cached, but
-  the live view keeps the checkpoint's next action and `[checkpoint]` badge.
-- `--save` is accepted for compatibility and means "cache the brief" (which is
-  now always on).
-- A brief older than the latest stored event turns into `[stale]`. Re-run
-  `pase analyze --session …` to refresh it.
-
-Legacy analysis items written by older builds remain readable in
-`pase returns --all` with an `[analysis]` badge, but nothing new creates them.
-Failures are isolated per session (one broken session does not stop the rest);
-the exit code is 1 only when every selected session failed or the backend is
-unavailable. Calls are sequential, one session at a time.
+- The human `title` replaces the agent title in the list, preview and detail.
+- A summary does not mark work done; it only recommends `[close]`/`[keep]`.
+- `--save` is accepted for compatibility and ignored (summaries are always
+  cached).
+- Failures are isolated per session (one unusable reply does not stop the
+  batch); an unreachable backend stops the batch. The exit code is 1 only when
+  every selected session failed or the backend is unavailable.
 
 The TUI starts the same worker automatically after its first frame (see above)
-and refreshes as briefs land; the locked-down equivalent for scripts is
-`pase analyze --pending`. The plain `pase` command does not block on analysis
-and only points at the hint when live sessions are still `[unanalyzed]`.
+and refreshes rows as summaries land; the locked-down equivalent for scripts is
+`pase summarize --pending`. The plain `pase` command does not block on summaries
+and only points at the hint while live sessions are still `[unsummarized]`.
 
 ## LLM backends
 
@@ -486,18 +504,19 @@ and only points at the hint when live sessions are still `[unanalyzed]`.
 | `opencode` | `opencode run --format json --archived --model …` | `opencode-go/deepseek-v4.1-flash` | OpenCode's own stored auth |
 
 `PASE_LLM_BACKEND`, `PASE_LLM_MODEL`, `PASE_LLM_BASE_URL` and
-`PASE_LLM_API_KEY` override the file. `pase analyze --backend/--model` override
-the config for that run only; `pase sync --analyze` always uses the configured
-backend.
+`PASE_LLM_API_KEY` override the file. `pase summarize --backend/--model`
+(and its `analyze` alias) override the config for that run only;
+`pase sync --analyze` always uses the configured backend.
 
 - **ollama** also covers llama.cpp, LM Studio and generic OpenAI-compatible
   endpoints. The request keeps the strict `json_schema` response format, with
   the existing one-shot relaxed retry for servers that reject it.
 - **deepseek** is the hosted API. If no key is configured it raises
   `DEEPSEEK_API_KEY is not set (export it or set [llm] api_key)` before making
-  a request. **Privacy:** the bounded digest (user prompts, assistant prose and
-  one-line tool summaries) and the compact git summary are sent to
-  `api.deepseek.com`.
+  a request. **Privacy:** the summary digest contains user + assistant prose
+  only (no tools, file contents or git). The separate item-analysis path still
+  sends one-line tool summaries and a compact git summary; `pase summarize`
+  never does. Both go to `api.deepseek.com` when that backend is selected.
 - **opencode** shells out, no SDK: `opencode run --format json --archived
   --model <model> <prompt>` with no shell, a timeout and `stdin` closed. The
   prompt is prefixed with `Do not use tools. Return only the requested JSON.`
@@ -508,8 +527,10 @@ backend.
   **each run creates an archived OpenCode session** as a side effect (archived
   so it stays out of the session lists).
 
-If `[llm] enabled = false` (or `PASE_NO_LLM=1`), `pase analyze` fails clearly
-without calling anything and sync keeps writing deterministic snapshots.
+If `[llm] enabled = false` (or `PASE_NO_LLM=1`), `pase summarize` fails clearly
+without calling anything and sync keeps writing deterministic snapshots. The
+live view falls back to the deterministic conversation-only What for
+unsummarized sessions.
 
 ### Ollama defaults
 
@@ -560,9 +581,12 @@ all three backends, plus `[discovery]`, `[sync]` and `[inbox]`.
 Ollama's default `num_ctx` is **2048 tokens**. The OpenAI-compatible endpoint
 ignores `options.num_ctx`/`num_ctx`, so an oversized prompt is silently
 truncated — usually losing the system prompt, after which the model returns the
-wrong schema. That is why `max_digest_chars` defaults to **6000** (≈1500
-tokens) and the prompt includes only a compact git summary and 150-char previous
-snapshot fields.
+wrong schema. That is why the item-analysis digest `max_digest_chars` defaults
+to **6000** (≈1500 tokens) and that prompt includes only a compact git summary
+and 150-char previous snapshot fields. Session summaries are a separate,
+conversation-only path with a 24k budget (16k chunks, map-reduced) and their own
+strict JSON schema; on a 2k-context local model, raise the context as below if
+you want the larger summary digest to arrive intact.
 
 If you want larger digests, raise Ollama's context:
 
@@ -597,20 +621,21 @@ Environment overrides (win over the file): `PASE_LLM_BACKEND`,
 `PASE_CLAUDE_DIR`, `PASE_OPENCODE_DB`, `PASE_WATCH_INTERVAL`,
 `PASE_HIDE_WORKING`, `PASE_ONLY_CHECKPOINTED`, `PASE_MAX_ROWS`,
 `PASE_SYNC_AUTO_ITEMS`, `PASE_SYNC_AUTO_ANALYZE`, `PASE_SYNC_ANALYZE`,
-`PASE_LIVE_AUTO_ANALYZE`, `PASE_LIVE_AUTO_ANALYZE_WORKING`.
+`PASE_LIVE_AUTO_ANALYZE`, `PASE_LIVE_AUTO_ANALYZE_WORKING`,
+`PASE_LIVE_SUMMARY_BATCH`.
 `NO_COLOR` is respected (output is plain text).
 
-The live tab's automatic analysis is configured in its own table:
+The live tab's automatic summaries are configured in their own table:
 
 ```toml
 [live]
-auto_analyze = true          # fill missing/stale briefs while the TUI is open
-auto_analyze_working = true  # a working session with no brief is analyzed once
+auto_analyze = true          # summarize pending live sessions while the TUI is open
+summary_batch = 5            # oldest-first sessions per open (TUI or summarize)
+auto_analyze_working = true  # legacy key, accepted for compatibility
 ```
 
-Set `auto_analyze = false` for an entirely read-only TUI, or
-`auto_analyze_working = false` to wait until a working session stops before
-giving it its first brief.
+Set `auto_analyze = false` for an entirely read-only TUI. `summary_batch` also
+caps `pase summarize --pending`; `pase summarize --all` ignores it.
 
 ## Scheduling (shipped, not installed)
 
@@ -640,7 +665,12 @@ safe to overlap thanks to the lock (a second run exits immediately).
   live session even when no checkpoint exists.
 - No web UI, notifications, agent orchestration, or autonomous execution.
 - Git state is a read-only snapshot (branch, short status, diffstat); full diffs
-  never enter prompts.
+  never enter prompts. Summaries deliberately ignore git entirely.
+- A summary is a model recommendation, not ground truth: `[close]` means the
+  conversation looked finished, never that the work was verified. Files with no
+  user/assistant prose cannot be summarized and stay `[unsummarized]`.
+- `question`/`approval` sessions are never summarized automatically; they stay
+  pinned first with `[needs you]`.
 
 ### Deliberately deferred (not in this pass)
 

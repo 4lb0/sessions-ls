@@ -8,7 +8,7 @@ import sqlite3
 import sys
 import time
 
-from . import analysis, checkpoint, db, inbox, live, sync
+from . import analysis, checkpoint, db, inbox, live, summaries, sync
 from .config import ConfigError, load_config, override_backend
 from .models import ITEM_ACTIVE, ITEM_DISMISSED, ITEM_DONE
 
@@ -75,7 +75,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser(
         "show", parents=[common],
-        help="full expansion for a live session or a work item",
+        help="full summary for a live session or full expansion for a work item",
     )
     p.add_argument("id")
 
@@ -124,33 +124,49 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--analyze", action="store_true",
                    help="also run the opt-in LLM analysis queue")
 
+    def summary_args(parser) -> None:
+        parser.add_argument(
+            "--backend", choices=("ollama", "deepseek", "opencode"),
+            default=None, help="override [llm] backend for this run")
+        parser.add_argument("--model", default=None,
+                            help="override the model for this run")
+        parser.add_argument(
+            "--session", default=None,
+            help="summarize (or refresh) one tracked session (kind:id or id)")
+        parser.add_argument(
+            "--pending", action="store_true",
+            help="summarize the oldest pending live sessions "
+                 "([live] summary_batch, default 5); this is the default")
+        parser.add_argument(
+            "--all", action="store_true",
+            help="summarize every pending session (explicit; no batch cap)")
+        parser.add_argument(
+            "--json", action="store_true", help="emit the report as JSON")
+        parser.add_argument(
+            "--timeout", type=float, default=None,
+            help="per-call timeout in seconds (default [llm] timeout)")
+
+    p = sub.add_parser(
+        "summarize", parents=[common],
+        help="write conversation-only session summaries (explicit, opt-in)",
+        description="Summarize live sessions from user/assistant conversation "
+                    "only. Sends a bounded digest to the configured backend: "
+                    "api.deepseek.com with --backend deepseek, the OpenCode CLI "
+                    "with --backend opencode (each run creates an archived "
+                    "session), or local Ollama by default. Never creates work "
+                    "items.",
+    )
+    summary_args(p)
+
     p = sub.add_parser(
         "analyze", parents=[common],
-        help="analyze currently open sessions with the LLM (explicit, opt-in)",
-        description="Analyze open/live sessions on demand. Sends a bounded "
-                    "digest to the configured backend: api.deepseek.com with "
-                    "--backend deepseek, the OpenCode CLI with --backend "
-                    "opencode (each run creates an archived session), or "
-                    "local Ollama by default.",
+        help="alias for `pase summarize` (kept for muscle memory)",
+        description="Alias for `pase summarize`: conversation-only session "
+                    "summaries, no work items.",
     )
-    p.add_argument("--backend", choices=("ollama", "deepseek", "opencode"),
-                   default=None,
-                   help="override [llm] backend for this run")
-    p.add_argument("--model", default=None,
-                   help="override the model for this run")
-    p.add_argument("--session", default=None,
-                   help="analyze one tracked session (kind:id or id)")
-    p.add_argument("--pending", action="store_true",
-                   help="analyze exactly the sessions the live view needs "
-                        "(missing or stale briefs), under the shared lock")
-    p.add_argument("--all", action="store_true",
-                   help="include live sessions still working")
+    summary_args(p)
     p.add_argument("--save", action="store_true",
-                   help="compatibility: the brief is always cached (no work item)")
-    p.add_argument("--json", action="store_true",
-                   help="emit the report as JSON")
-    p.add_argument("--timeout", type=float, default=None,
-                   help="per-call timeout in seconds (default [llm] timeout)")
+                   help="compatibility: summaries are always cached")
 
     sub.add_parser(
         "tui", parents=[common],
@@ -236,7 +252,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # Per-run overrides must also apply to the opportunistic sync that runs
     # before `pase analyze`, not only to the explicit pass.
-    if command == "analyze":
+    if command in ("analyze", "summarize"):
         try:
             override_backend(
                 cfg, getattr(args, "backend", None),
@@ -332,8 +348,8 @@ def main(argv: list[str] | None = None) -> int:
                 args.analyze or getattr(cfg, "sync_auto_analyze", False)
             )
             return _sync(cfg, args.watch, args.interval, analyze=analyze)
-        if command == "analyze":
-            return _analyze(conn, cfg, args)
+        if command in ("analyze", "summarize"):
+            return _summarize(conn, cfg, args)
         if command == "tui":
             from . import tui
 
@@ -625,139 +641,116 @@ def _split(conn, cfg, item_id: str, session_ref: str) -> int:
     return 0
 
 
-def _analyze(conn, cfg, args) -> int:
-    """Explicit analysis of currently open sessions; one LLM call at a time."""
-    if getattr(args, "pending", False):
-        return _analyze_pending(conn, cfg, args)
-    try:
-        selected, skipped = live.select_sessions(
-            conn, getattr(args, "session", None), bool(args.all)
-        )
-    except live.SessionNotFound:
-        _warn(f"no such session: {args.session}")
-        return 1
-
-    for key in skipped:
-        _warn(f"skipping {key}: session has no session_id")
-
-    if not selected:
-        if getattr(args, "json", False):
-            print(json.dumps({
-                "backend": cfg.llm_backend,
-                "model": cfg.llm_model,
-                "count": 0,
-                "failed": 0,
-                "sessions": [],
-            }, indent=2, ensure_ascii=False))
-        else:
-            print("No open sessions to analyze.")
-        return 1 if skipped else 0
-
-    try:
-        analysis.preflight(cfg)
-    except analysis.LLMUnavailable as exc:
-        _warn(str(exc))
-        return 1
-
-    payloads: list[dict] = []
-    failures = 0
-    for session in selected:
-        try:
-            snapshot = analysis.analyze_session(conn, cfg, session)
-        except (analysis.LLMUnavailable, analysis.LLMInvalid) as exc:
-            failures += 1
-            payload = live.report_payload(session, error=str(exc))
-            payloads.append(payload)
-            if not args.json:
-                print(live.render_result(payload))
-            _warn(f"{session['key']}: {exc}")
-            continue
-        except Exception as exc:  # one broken session never stops the rest
-            failures += 1
-            payload = live.report_payload(
-                session, error=f"unexpected: {exc}"
-            )
-            payloads.append(payload)
-            if not args.json:
-                print(live.render_result(payload))
-            _warn(f"{session['key']}: analysis failed: {exc}")
-            continue
-
-        # Always cache the brief. ``--save`` is kept for compatibility; it no
-        # longer creates an analysis work item. A checkpoint snapshot is never
-        # touched: the live view prefers it over the cached brief.
-        live.cache_brief(conn, session, snapshot)
-        payload = live.report_payload(session, snapshot, cached=True)
-        payloads.append(payload)
-        if not args.json:
-            print(live.render_result(payload))
-
-    if args.json:
-        print(json.dumps({
-            "backend": cfg.llm_backend,
-            "model": cfg.llm_model,
-            "count": len(payloads) - failures,
-            "failed": failures,
-            "sessions": payloads,
-        }, indent=2, ensure_ascii=False))
-    return 1 if failures == len(selected) else 0
+def _summary_json(cfg, payloads: list[dict], total: int, failed: int,
+                  stopped: bool) -> None:
+    print(json.dumps({
+        "backend": cfg.llm_backend,
+        "model": cfg.llm_model,
+        "pending": total,
+        "count": sum(1 for payload in payloads if not payload.get("error")),
+        "failed": failed,
+        "stopped": stopped,
+        "sessions": payloads,
+    }, indent=2, ensure_ascii=False))
 
 
-def _analyze_pending(conn, cfg, args) -> int:
-    """`pase analyze --pending`: one pass over the live view's missing briefs.
+def _summarize(conn, cfg, args) -> int:
+    """Write conversation-only summaries; ``pase analyze`` is an alias.
 
-    Same selection, lock and path as the TUI worker. No work items, no
-    snapshots. A lock held by another analyzer is skipped without an error.
+    Every path takes the shared ``<state.db>.brief.lock`` so the CLI and the
+    TUI worker never overlap. Nothing here creates a work item or a snapshot.
     """
+    as_json = bool(getattr(args, "json", False))
+    session_ref = getattr(args, "session", None)
+
+    if session_ref:
+        row = db.resolve_session(conn, session_ref)
+        if row is None:
+            _warn(f"no such session: {session_ref}")
+            return 1
+        if not (row["session_id"] or "").strip():
+            _warn(f"skipping {row['key']}: session has no session_id")
+            return 1
+        try:
+            with live.BriefLock(cfg):
+                analysis.preflight(cfg)
+                summary = summaries.summarize_session(conn, cfg, row)
+                live.cache_summary(conn, row, summary)
+        except sync.LockHeld:
+            # The TUI worker owns the lock: do nothing, like --pending.
+            return 0
+        except (analysis.LLMUnavailable, analysis.LLMInvalid) as exc:
+            payload = live.summary_payload(row, error=str(exc))
+            if as_json:
+                _summary_json(cfg, [payload], 1, 1, False)
+            else:
+                print(live.render_result(payload))
+            _warn(f"{row['key']}: {exc}")
+            return 1
+        except Exception as exc:
+            payload = live.summary_payload(
+                row, error=f"unexpected: {exc}"
+            )
+            if as_json:
+                _summary_json(cfg, [payload], 1, 1, False)
+            else:
+                print(live.render_result(payload))
+            _warn(f"{row['key']}: summary failed: {exc}")
+            return 1
+        payload = live.summary_payload(row, summary, cached=True)
+        if as_json:
+            _summary_json(cfg, [payload], 1, 0, False)
+        else:
+            print(live.render_result(payload))
+        return 0
+
+    # ``--all`` is the explicit no-cap path; the default and ``--pending`` are
+    # the same oldest-first batch of ``[live] summary_batch`` sessions.
+    limit = 0 if bool(getattr(args, "all", False)) else None
     try:
-        report = live.analyze_pending(conn, cfg)
+        report = live.summarize_pending(conn, cfg, limit=limit)
     except sync.LockHeld:
-        # Another analyzer (the TUI worker) owns the lock: do nothing.
         return 0
 
     results = report.get("results") or []
     payloads: list[dict] = []
     failures = 0
+    stopped = bool(
+        report.get("backend_unavailable") or report.get("stopped")
+    )
     for result in results:
         session = result["session"]
         error = result.get("error")
         if error is not None:
             failures += 1
-            payload = live.report_payload(session, error=error)
+            payload = live.summary_payload(session, error=error)
             payloads.append(payload)
-            if not args.json:
+            if not as_json:
                 print(live.render_result(payload))
             _warn(f"{session['key']}: {error}")
             continue
-        payload = live.report_payload(
-            session, result["snapshot"], cached=True
+        payload = live.summary_payload(
+            session, result["summary"], cached=True
         )
         payloads.append(payload)
-        if not args.json:
+        if not as_json:
             print(live.render_result(payload))
 
     if report.get("error") and not payloads:
         _warn(str(report["error"]))
-        return 1
-    if report.get("backend_unavailable"):
+    elif report.get("backend_unavailable"):
         _warn(str(report.get("error") or "backend unavailable"))
 
-    if args.json:
-        print(json.dumps({
-            "backend": cfg.llm_backend,
-            "model": cfg.llm_model,
-            "pending": report.get("total", 0),
-            "count": len(report.get("written") or []),
-            "failed": failures,
-            "stopped": bool(report.get("backend_unavailable")),
-            "sessions": payloads,
-        }, indent=2, ensure_ascii=False))
-    elif not payloads:
-        print("No pending sessions to analyze.")
+    if as_json:
+        _summary_json(
+            cfg, payloads, int(report.get("total") or 0), failures, stopped
+        )
+    elif not results:
+        print("No pending sessions to summarize.")
 
     if report.get("backend_unavailable"):
         return 1
-    return 1 if failures == len(results) and results else 0
+    return 1 if results and failures == len(results) else 0
 
 
 def _sync(cfg, watch: bool, interval: int | None,

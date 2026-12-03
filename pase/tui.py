@@ -25,7 +25,7 @@ import time
 import tty
 import unicodedata
 
-from . import analysis, db, inbox, live, sync
+from . import analysis, db, inbox, live, summaries, sync
 
 MIN_WIDTH = 40
 MIN_HEIGHT = 10
@@ -72,6 +72,10 @@ BADGE_COLORS = {
     "[analysis]": "\x1b[36m",
     "[stale]": "\x1b[2m",
     "[checkpoint]": "\x1b[32m",
+    "[close]": "\x1b[32m",
+    "[keep]": "\x1b[33m",
+    "[needs you]": "\x1b[1;31m",
+    "[unsummarized]": "\x1b[33m",
     "[analyzed]": "\x1b[36m",
     "[unanalyzed]": "\x1b[33m",
 }
@@ -248,6 +252,9 @@ def view_search_text(view: dict) -> str:
         str(_value(view, "status", "")),
         str(_value(view, "project", "")),
         str(_value(view, "why", "")),
+        str(_value(view, "what", "")),
+        str(_value(view, "story", "")),
+        str(_value(view, "close_text", "")),
         str(_value(view, "next_action", "")),
         str(_value(view, "remaining", "")),
         str(_value(view, "classification", "")),
@@ -524,7 +531,9 @@ def render_live_row(view: dict, width: int, selected: bool = False,
     show_status = budget >= 52
     show_kind = budget >= 44
     show_age = budget >= 40
-    show_badges = budget >= 96
+    # Close badges are the primary summary signal; show them before the very
+    # widest layout kicks in.
+    show_badges = budget >= 80
 
     prefix_plain = f" {hot} {mark} {glyph} "
     if show_status:
@@ -589,8 +598,13 @@ def render_live_row(view: dict, width: int, selected: bool = False,
 
 
 def render_live_preview(view: dict | None, width: int, color: bool = False,
-                        max_lines: int = 14) -> list[str]:
-    """The preview pane for a live session: reason, tail, next, git, events."""
+                        max_lines: int = 24) -> list[str]:
+    """The preview pane: What / Story / Close / Next plus session refs.
+
+    Conversation-only by design: there are no tool dumps, event tails or git
+    lines here. Long story paragraphs wrap; the pane may be taller than the
+    terminal and the detail view (as well as the preview list) scrolls.
+    """
     budget = max(1, int(width) - 1)
     if view is None:
         return []
@@ -600,6 +614,7 @@ def render_live_preview(view: dict | None, width: int, color: bool = False,
     status = str(_value(view, "status", "") or "unknown")
     age = str(_value(view, "age", "") or "")
     badges = [str(b) for b in (_value(view, "badges", []) or [])]
+    summarized = bool(_value(view, "summarized", False))
     lines: list[str] = []
 
     title_segments = [
@@ -617,43 +632,42 @@ def render_live_preview(view: dict | None, width: int, color: bool = False,
         title_segments.append((badge, BADGE_COLORS.get(badge, DIM)))
     lines.append(paint_segments(title_segments, budget, color))
 
-    def field(label: str, value: str) -> None:
+    def block(label: str, value: str, limit: int = 10) -> None:
         text = one_line(value)
-        lines.append(
-            _paint(f"  {label:<8}", DIM, color)
-            + truncate(text, max(1, budget - 10))
-        )
+        prefix = f"  {label:<8}"
+        indent = " " * cell_width(prefix)
+        wrapped = wrap_text(text, max(1, budget - cell_width(prefix)))
+        if not wrapped:
+            wrapped = [""]
+        lines.append(_paint(prefix, DIM, color) + wrapped[0])
+        for extra in wrapped[1:limit]:
+            lines.append(indent + extra)
+        if len(wrapped) > limit:
+            lines.append(indent + "…")
 
-    field("why", str(_value(view, "why", "") or "") or "(no prompt stored)")
-    last = _value(view, "last", {}) or {}
-    last_text = one_line(str(_value(last, "text", "") or ""))
-    if last_text:
-        last_line = f"{_value(last, 'label', '')}: {last_text}"
-        if _value(last, "age", ""):
-            last_line += f" ({_value(last, 'age')})"
-    else:
-        last_line = "(no events yet)"
-    field("last", last_line)
-    field("next", str(_value(view, "next_action", "") or "") or "-")
-    field("git", str(_value(view, "git_label", "") or "no git repo"))
-    field("key", key)
+    what = str(_value(view, "what", "") or _value(view, "why", "") or "")
+    block("what", what or "(no stored conversation)", limit=5)
+    block("story", str(_value(view, "story", "") or "") or "(unsummarized)",
+          limit=9)
+    close = str(_value(view, "close_text", "") or "") if summarized else "unknown"
+    block("close", close, limit=2)
+    next_action = str(_value(view, "next_action", "") or "")
+    if not next_action:
+        if not summarized and status in ("question", "approval"):
+            next_action = "answer the pending question (Enter jumps)"
+        elif not summarized:
+            next_action = f"run `pase summarize --session {key}`"
+        elif str(_value(view, "close_verdict", "")) == "safe_to_close":
+            next_action = "(nothing — safe to close)"
+        else:
+            next_action = "-"
+    block("next", next_action, limit=3)
+    block("key", key, limit=2)
     transcript = str(_value(view, "transcript_path", "") or "")
-    field("transcript", transcript or "(none)")
-
-    recent = _value(view, "recent", []) or []
-    if recent:
-        lines.append(_paint("  events", DIM, color))
-        for event in recent[-4:]:
-            kind = str(_value(event, "kind", "") or "")
-            label = "you" if kind == "user" else kind
-            text = one_line(str(_value(event, "text", "") or ""))
-            stamp = str(_value(event, "age", "") or "")
-            prefix = f"    {label:<9}"
-            room = max(1, budget - cell_width(prefix) - 4)
-            suffix = f"  {stamp}" if stamp else ""
-            lines.append(
-                _paint(prefix, DIM, color) + truncate(text, room) + suffix
-            )
+    block("transcript", transcript or "(none)", limit=2)
+    tmux = str(_value(view, "tmux_target", "") or "")
+    if tmux:
+        block("tmux", tmux, limit=2)
     return lines[:max_lines]
 
 
@@ -1012,7 +1026,7 @@ class LiveState(TuiState):
         key = (item_id, width)
         if key not in self.preview_cache:
             self.preview_cache[key] = render_live_preview(
-                view, width, color=color, max_lines=14
+                view, width, color=color, max_lines=24
             )
         return self.preview_cache[key][:max_lines]
 
@@ -1040,10 +1054,11 @@ class LiveState(TuiState):
         key = _view_id(view)
         parts = [
             f"session: {key}",
-            f"why: {_value(view, 'why', '') or '-'}",
-            f"last: {(_value(view, 'last', {}) or {}).get('text', '') or '-'}",
+            f"title: {_value(view, 'title', '') or '-'}",
+            f"what: {_value(view, 'what', '') or '-'}",
+            f"story: {_value(view, 'story', '') or '-'}",
+            f"close: {_value(view, 'close_text', '') or 'unknown'}",
             f"next: {_value(view, 'next_action', '') or '-'}",
-            f"git: {_value(view, 'git_label', '') or '-'}",
         ]
         try:
             ok, message = inbox.copy_text("\n".join(parts))
@@ -1203,7 +1218,7 @@ def perform_jump(view: dict, run=None) -> bool:
 # ---------------------------------------------------------------------------
 
 LIVE_HINTS = (
-    "  ↑↓/jk move   ⏎ jump   → detail   r analyze   Tab returns   c copy   "
+    "  ↑↓/jk move   ⏎ jump   → detail   r summarize   Tab returns   c copy   "
     "/ filter   R refresh   ? help   q quit",
     "  ↑↓/jk  ⏎ jump  → detail  r  Tab returns  c  /  R  ?  q",
     "  ↑↓  ⏎ jump  →  r  Tab  /  R  ?  q",
@@ -1224,11 +1239,11 @@ DETAIL_HINTS = (
     "  ↑↓  g/G  c  ←  q",
 )
 LIVE_DETAIL_HINTS = (
-    "  ↑↓ scroll   PgUp/PgDn   g/G   ⏎ jump   c copy   R refresh   "
+    "  ↑↓ scroll   PgUp/PgDn   g/G   ⏎ jump   r summarize   c copy   R refresh   "
     "←/esc back   q quit",
-    "  ↑↓ scroll  PgUp/PgDn  g/G  ⏎ jump  c  R  ←/esc  q",
-    "  ↑↓  PgUp/PgDn  g/G  ⏎  c  ←  q",
-    "  ↑↓  g/G  c  ←  q",
+    "  ↑↓ scroll  PgUp/PgDn  g/G  ⏎ jump  r  c  R  ←/esc  q",
+    "  ↑↓  PgUp/PgDn  g/G  ⏎  r  c  ←  q",
+    "  ↑↓  g/G  r  c  ←  q",
 )
 RESUME_HINTS = (
     "  ↑↓ scroll   PgUp/PgDn   g/G   ⏎ jump   c copy   r detail   ←/esc back   q quit",
@@ -1251,7 +1266,7 @@ HELP_LINES = (
     "  ← / h          detail/resume: back to the list",
     "                 live list: no-op · returns list: switch to live",
     "  Esc / ⌫        same as ← in detail/resume (Esc quits in the list)",
-    "  r              live: analyze the selected session · returns: detail",
+    "  r              live: re-summarize the selected session · returns: detail",
     "  c              copy the continuation prompt (or the live expansion)",
     "  a              returns tab: toggle --all (legacy/analysis items)",
     "  R              refresh the live list + briefs / return view + git",
@@ -1261,7 +1276,8 @@ HELP_LINES = (
     "",
     "Live glyphs (sl): ⠋ working   ○ awaiting   ? question   ! approval",
     "Returns glyphs: ● next action   ! blocked   ○ stale   ? legacy   ✓ done",
-    "Open sessions without a brief are analyzed in the background at start.",
+    "Live sessions without a summary are summarized in the background at start.",
+    "Summaries use the conversation only (no tools, commands, files or git).",
     "Read-only: done / dismiss / snooze stay in the plain CLI.",
 )
 
@@ -1269,7 +1285,7 @@ HELP_LINES = (
 class PaseTui:
     def __init__(self, conn, cfg, state: TuiState | None = None,
                  tick: float = 0.25, analyzer=None, jump_fn=None,
-                 auto_analyze: bool | None = None) -> None:
+                 auto_analyze: bool | None = None, summarizer=None) -> None:
         self.conn = conn
         self.cfg = cfg
         # `state` stays the checkpoint return view for compatibility; the live
@@ -1283,9 +1299,10 @@ class PaseTui:
         self.resized = False
         self.tick = tick
         self.analyzer = analyzer
+        self.summarizer = summarizer or analyzer
         self.jump_fn = jump_fn or perform_jump
         self.auto_analyze = auto_analyze
-        self.worker: live.BriefWorker | None = None
+        self.worker: live.SummaryWorker | None = None
         self.pending_jump: dict | None = None
         self._worker_snapshot: dict | None = None
         self._worker_written = 0
@@ -1311,13 +1328,14 @@ class PaseTui:
         if self.worker is not None or self.conn is None:
             return None
         try:
-            if not live.pending_sessions(self.conn, self.cfg):
+            if not live.pending_summaries(self.conn, self.cfg):
                 return None
         except Exception:
             # A broken query must never stop the TUI from opening.
             return None
-        worker = live.BriefWorker(
-            self.cfg, analyzer=self.analyzer, progress=self._on_analysis_progress
+        worker = live.SummaryWorker(
+            self.cfg, summarizer=self.summarizer,
+            progress=self._on_summary_progress,
         )
         self.worker = worker
         self._worker_snapshot = worker.snapshot()
@@ -1325,10 +1343,13 @@ class PaseTui:
         worker.start()
         return worker
 
-    def _on_analysis_progress(self, done: int, total: int, key: str,
-                              written: bool = False) -> None:
+    def _on_summary_progress(self, done: int, total: int, key: str,
+                             written: bool = False, session=None) -> None:
         # Called from the worker thread: do not touch the terminal here.
         pass
+
+    # Backwards-compatible name for tests/plugins that wired the old worker.
+    _on_analysis_progress = _on_summary_progress
 
     def _poll_worker(self) -> bool:
         """Refresh/draw when the worker advances. Runs on the main thread."""
@@ -1351,15 +1372,15 @@ class PaseTui:
         if snap["state"] in ("done", "error", "locked"):
             if snap["state"] == "done":
                 self._set_message(
-                    f"analyzed {snap['done']}/{snap['total']} session"
+                    f"summarized {snap['done']}/{snap['total']} session"
                     f"{'' if snap['total'] == 1 else 's'}"
                 )
             elif snap["state"] == "locked":
                 self._set_message(
-                    "analysis skipped: another analyzer is running"
+                    "summaries skipped: another summarizer is running"
                 )
             else:
-                self._set_message(f"analysis stopped: {snap['error']}")
+                self._set_message(f"summaries stopped: {snap['error']}")
             self.worker = None
             if not refreshed:
                 self._live_refresh_after_worker()
@@ -1557,7 +1578,7 @@ class PaseTui:
                 state.open_resume(self.conn, self.cfg)
         elif key == "r":
             if self.tab == "live":
-                self.analyze_selected()
+                self.summarize_selected()
             else:
                 state.open_detail(self.conn, self.cfg)
         elif key == "c":
@@ -1622,6 +1643,9 @@ class PaseTui:
                 self.refresh_all(clear_cache=True)
             else:
                 self.refresh(clear_cache=True)
+        elif key == "r" and self.tab == "live" and pause_key is None:
+            # Re-summarize from the live detail, keeping the detail open.
+            self.summarize_selected()
         elif pause_key is not None and key == pause_key:
             if alternate == "detail":
                 state.open_detail(self.conn, self.cfg)
@@ -1664,8 +1688,8 @@ class PaseTui:
             self._set_message("refreshed" if ok_live and ok_returns
                               else "refresh failed")
 
-    def analyze_selected(self) -> bool:
-        """Analyze the selected live session and cache its brief (LLM)."""
+    def summarize_selected(self) -> bool:
+        """Re-summarize the selected live session and refresh its row."""
         view = self.live.selected_view()
         if view is None:
             self._set_message("nothing selected")
@@ -1676,24 +1700,29 @@ class PaseTui:
         if session is None:
             self._set_message(f"no such session: {key}")
             return False
-        self._set_message(f"analyzing {key}…")
+        self._set_message(f"summarizing {key}…")
         self.draw()
         try:
             analysis.preflight(self.cfg)
-            snapshot = analysis.analyze_session(
+            summary = summaries.summarize_session(
                 self.conn, self.cfg, session
             )
-            live.cache_brief(self.conn, session, snapshot)
+            live.cache_summary(self.conn, session, summary)
         except (analysis.LLMUnavailable, analysis.LLMInvalid) as exc:
             self._set_message(f"{key}: {exc}")
             return False
         except Exception as exc:
-            self._set_message(f"{key}: analysis failed: {exc}")
+            self._set_message(f"{key}: summary failed: {exc}")
             return False
         self.live.clear_cache()
+        self.state.clear_cache()
         self.live.refresh(self.conn, self.cfg)
-        self._set_message(f"analyzed {key} · brief cached")
+        self._set_message(f"summarized {key} · summary cached")
         return True
+
+    # Kept for callers/tests written against the brief-era name.
+    def analyze_selected(self) -> bool:
+        return self.summarize_selected()
 
     def sync_now(self) -> None:
         self._set_message("syncing…")
@@ -1801,10 +1830,6 @@ class PaseTui:
                 1 for view in state.views
                 if _value(view, "status", "") in ("awaiting", "question", "approval")
             )
-            dirty = sum(
-                1 for view in state.views
-                if (_value(view, "git", {}) or {}).get("dirty")
-            )
             bits = ["live"]
             if state.query:
                 bits.append(f"{count}/{total} sessions")
@@ -1814,8 +1839,6 @@ class PaseTui:
                 bits.append(f"{working} working")
             if awaiting:
                 bits.append(f"{awaiting} awaiting")
-            if dirty:
-                bits.append(f"{dirty} dirty")
         else:
             state = self.state
             count = len(state.views)

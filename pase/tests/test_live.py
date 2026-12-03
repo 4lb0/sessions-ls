@@ -10,18 +10,18 @@ from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 from pase import checkpoint, cli, db, inbox, live, sessions_ls, tui
-from pase.models import DiscoveredSession, SnapshotData
+from pase.models import DiscoveredSession, SnapshotData, SummaryData
 
 from helpers import FakeResponse, PaseTest
 
 VALID = json.dumps({
-    "why_goal": "Fix the login bug",
-    "done": "Added a regression test",
-    "decisions": "Kept the session format",
-    "remaining": "Run the full suite",
+    "title": "Login fix",
+    "what": "You fixed the login bug and added a regression test.",
+    "story": ("You inspected the auth module. The session check was inverted. "
+              "You corrected it and added a test."),
+    "close_verdict": "keep_open",
+    "close_reason": "The full suite still has to run.",
     "next_action": "Run pytest tests/test_auth.py",
-    "classification": "awaiting_validation",
-    "unclear": False,
 })
 
 
@@ -66,6 +66,21 @@ class LiveFixture(PaseTest):
         )
         conn.commit()
         return int(cur.lastrowid)
+
+    def save_summary(self, conn, key: str, upto: int,
+                     title: str = "Human title",
+                     verdict: str = "keep_open",
+                     next_action: str = "run the tests") -> None:
+        db.save_summary(conn, key, SummaryData(
+            title=title,
+            what="You fixed the login flow.",
+            story="You read the module. You fixed the check. Tests passed.",
+            close_verdict=verdict,
+            close_reason="The suite has not run." if verdict != "safe_to_close"
+            else "The conversation ended.",
+            next_action=next_action,
+            upto_event_id=upto,
+        ))
 
     def discovered(self, key: str, status: str = "awaiting",
                    name: str | None = None, cwd: str | None = None,
@@ -128,16 +143,18 @@ class LiveViewTest(LiveFixture):
         self.assertEqual(one["last"]["age"], "20s")
         self.assertEqual(one["next_action"], "")
         self.assertEqual(one["next_source"], None)
-        self.assertEqual(one["badges"], ["[unanalyzed]"])
+        self.assertEqual(one["badges"], ["[unsummarized]"])
+        self.assertFalse(one["summarized"])
         self.assertEqual(two["why"], "")
         self.assertEqual(two["last"]["label"], "")
 
         text = live.render(views)
         self.assertIn("claude", text)
         self.assertIn("Login", text)
-        self.assertIn("why: Fix the login bug", text)
-        self.assertIn("last: assistant:", text)
-        self.assertIn("next: -  [unanalyzed]", text)
+        self.assertIn("what: Fix the login bug", text)
+        self.assertIn("[unsummarized]", text)
+        self.assertNotIn("why:", text)
+        self.assertNotIn("git:", text)
 
     def test_working_session_shows_the_latest_tool_action(self):
         conn = self.connect()
@@ -180,9 +197,9 @@ class LiveViewTest(LiveFixture):
             view["next_action"], "finish sw.ar and curl https://sw.ar/"
         )
         self.assertEqual(view["next_source"], "checkpoint")
-        self.assertIn("[checkpoint]", view["badges"])
-        self.assertIn("[unanalyzed]", view["badges"])
+        self.assertIn("[unsummarized]", view["badges"])
         self.assertEqual(view["why"], "ship the landing pages")
+        self.assertIn("[unsummarized]", live.render({"sessions": [view]}))
 
         # The checkpoint return list is unrelated and still shows the item.
         returns = inbox.list_views(conn, self.cfg)
@@ -190,35 +207,58 @@ class LiveViewTest(LiveFixture):
         text = inbox.render_inbox(conn, self.cfg)
         self.assertIn("finish sw.ar", text)
 
-    def test_brief_supplies_next_then_turns_stale_on_a_newer_event(self):
+    def test_summary_supplies_title_close_and_next_then_turns_stale(self):
         conn = self.connect()
         now = int(time.time())
-        self.add_session(conn, "claude:brief", activity=now)
-        latest = self.add_event(conn, "claude:brief", "u1", "user",
+        self.add_session(conn, "claude:summary", activity=now,
+                         name="agent title")
+        latest = self.add_event(conn, "claude:summary", "u1", "user",
                                 "Add the cache", now - 30)
-        db.save_brief(
-            conn, "claude:brief",
-            SnapshotData(
-                why_goal="Add the cache", next_action="write the cache test",
-                classification="incomplete", source="llm",
-                upto_event_id=latest,
-            ),
-            now_ts=now,
-        )
-        discovered = [self.discovered("claude:brief", activity=now)]
+        self.save_summary(conn, "claude:summary", latest, title="Cache handoff",
+                          verdict="keep_open", next_action="write the cache test")
+        discovered = [self.discovered("claude:summary", activity=now)]
         with mock.patch("pase.sessions_ls.discover", return_value=discovered):
             view = live.build(conn, self.cfg, now=now)["sessions"][0]
+        self.assertEqual(view["title"], "Cache handoff")
         self.assertEqual(view["next_action"], "write the cache test")
-        self.assertEqual(view["next_source"], "brief")
-        self.assertEqual(view["badges"], ["[analyzed]"])
+        self.assertEqual(view["next_source"], "summary")
+        self.assertEqual(view["badges"], ["[keep]"])
         self.assertFalse(view["stale"])
+        self.assertEqual(view["close_text"], "Not yet — The suite has not run.")
 
-        self.add_event(conn, "claude:brief", "a1", "assistant",
+        self.add_event(conn, "claude:summary", "a1", "assistant",
                        "Cache written.", now)
         with mock.patch("pase.sessions_ls.discover", return_value=discovered):
             stale = live.build(conn, self.cfg, now=now)["sessions"][0]
         self.assertTrue(stale["stale"])
-        self.assertEqual(stale["badges"], ["[stale]"])
+        self.assertEqual(stale["badges"], ["[keep]", "[stale]"])
+
+    def test_close_badge_and_blocked_pinning(self):
+        conn = self.connect()
+        now = int(time.time())
+        self.add_session(conn, "claude:done", status="awaiting", activity=now - 10)
+        self.add_session(conn, "claude:blocked", status="approval",
+                         activity=now)
+        self.add_session(conn, "claude:question", status="question",
+                         activity=now - 5)
+        latest = self.add_event(conn, "claude:done", "u1", "user", "ship it", now)
+        self.save_summary(conn, "claude:done", latest, title="Ship it",
+                          verdict="safe_to_close", next_action="")
+        discovered = [
+            self.discovered("claude:done", "awaiting", activity=now - 10),
+            self.discovered("claude:blocked", "approval", activity=now),
+            self.discovered("claude:question", "question", activity=now - 5),
+        ]
+        with mock.patch("pase.sessions_ls.discover", return_value=discovered):
+            views = live.build(conn, self.cfg, now=now)["sessions"]
+        self.assertEqual(
+            [view["key"] for view in views],
+            ["claude:blocked", "claude:question", "claude:done"],
+        )
+        self.assertEqual(views[0]["badges"], ["[needs you]"])
+        self.assertEqual(views[1]["badges"], ["[needs you]"])
+        self.assertEqual(views[2]["badges"], ["[close]"])
+        self.assertEqual(views[2]["close_verdict"], "safe_to_close")
 
     def test_discovery_failure_falls_back_to_non_detached_db_sessions(self):
         conn = self.connect()
@@ -241,7 +281,7 @@ class LiveViewTest(LiveFixture):
             {"sessions": []}
         ).lower())
 
-    def test_git_marker_uses_the_cwd(self):
+    def test_git_is_kept_in_json_but_not_shown_in_the_human_view(self):
         conn = self.connect()
         self.add_session(conn, "claude:git", cwd=str(self.tmp))
         info = {
@@ -254,8 +294,15 @@ class LiveViewTest(LiveFixture):
         ]), mock.patch("pase.live.gitinfo.collect", return_value=info):
             views = live.build(conn, self.cfg)
         text = live.render(views)
-        self.assertIn("git: main 1 changed", text)
+        self.assertNotIn("Git", text)
+        self.assertNotIn("main 1 changed", text)
         self.assertTrue(views["sessions"][0]["git"]["dirty"])
+        show = live.render_session_show(
+            conn, self.cfg,
+            conn.execute("SELECT * FROM sessions WHERE key='claude:git'").fetchone(),
+        )
+        self.assertNotIn("Git", show)
+        self.assertNotIn("app.py", show)
 
 
 class LiveCliTest(LiveFixture):
@@ -277,9 +324,9 @@ class LiveCliTest(LiveFixture):
         with mock.patch("pase.sessions_ls.discover", return_value=discovered):
             code, out, err = self.run_cli()
             self.assertEqual(code, 0, err)
-            self.assertIn("why: Fix the login bug", out)
+            self.assertIn("what: Fix the login bug", out)
             self.assertIn("Login", out)
-            self.assertIn("[unanalyzed]", out)
+            self.assertIn("[unsummarized]", out)
 
             code, out, err = self.run_cli("--json")
             self.assertEqual(code, 0, err)
@@ -358,10 +405,44 @@ class LiveCliTest(LiveFixture):
                        "Read: pase/live.py", now - 17)
         code, out, err = self.run_cli("show", "claude:show")
         self.assertEqual(code, 0, err)
-        for expected in ("claude:show", "Why", "Explain the expansion",
-                         "Last events", "you:", "assistant:",
-                         "tool:", "Git", "key:", "transcript:"):
+        for expected in ("claude:show", "What", "Explain the expansion",
+                         "Story", "Here is the expansion.", "Close", "unknown",
+                         "Next", "key:", "transcript:", "tmux:"):
             self.assertIn(expected, out)
+        # It is a conversation-only handoff: no tool tail and no git section.
+        for removed in ("Last events", "tool:", "Git", "Read: pase/live.py"):
+            self.assertNotIn(removed, out)
+
+    def test_show_session_with_a_summary_has_the_human_sections(self):
+        conn = self.connect()
+        now = int(time.time())
+        self.add_session(conn, "claude:handoff", name="agent title",
+                         activity=now)
+        latest = self.add_event(conn, "claude:handoff", "u1", "user",
+                                "Ship the landing page", now)
+        self.save_summary(conn, "claude:handoff", latest,
+                          title="Landing page", verdict="safe_to_close",
+                          next_action="")
+        code, out, err = self.run_cli("show", "claude:handoff")
+        self.assertEqual(code, 0, err)
+        self.assertIn("[close]", out)
+        self.assertIn("Landing page", out)
+        self.assertNotIn("agent title", out)
+        for removed in ("Last events", "tool:", "Git", "git:"):
+            self.assertNotIn(removed, out)
+
+    def test_blocked_session_detail_does_not_ask_for_a_summary(self):
+        conn = self.connect()
+        now = int(time.time())
+        self.add_session(conn, "claude:blocked", status="question",
+                         activity=now)
+        self.add_event(conn, "claude:blocked", "u1", "user",
+                       "Which branch should I use?", now)
+        code, out, err = self.run_cli("show", "claude:blocked")
+        self.assertEqual(code, 0, err)
+        self.assertIn("[needs you]", out)
+        self.assertIn("answer the pending question", out)
+        self.assertNotIn("pase summarize --session", out)
 
     def test_show_work_item_keeps_the_existing_behavior(self):
         conn = self.connect()
@@ -379,7 +460,7 @@ class LiveCliTest(LiveFixture):
 
 
 class SchemaBriefTest(LiveFixture):
-    def test_v2_database_gains_session_briefs_in_place(self):
+    def test_v2_database_gains_session_briefs_and_summaries_in_place(self):
         import sqlite3
 
         path = self.tmp / "v2.db"
@@ -395,16 +476,75 @@ class SchemaBriefTest(LiveFixture):
                 "SELECT value FROM meta WHERE key='schema_version'"
             ).fetchone()["value"]
             self.assertEqual(int(version), db.SCHEMA_VERSION)
-            table = opened.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' "
-                "AND name='session_briefs'"
+            for name in ("session_briefs", "session_summaries"):
+                table = opened.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' "
+                    "AND name=?",
+                    (name,),
+                ).fetchone()
+                self.assertIsNotNone(table, name)
+        finally:
+            opened.close()
+
+    def test_v3_database_migrates_to_v4_and_keeps_legacy_briefs(self):
+        import sqlite3
+
+        path = self.tmp / "v3.db"
+        conn = sqlite3.connect(path)
+        conn.executescript(
+            """
+            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+            INSERT INTO meta VALUES ('schema_version', '3');
+            CREATE TABLE session_briefs (
+                session_key TEXT PRIMARY KEY,
+                why_goal TEXT NOT NULL DEFAULT '',
+                done TEXT NOT NULL DEFAULT '',
+                decisions TEXT NOT NULL DEFAULT '',
+                remaining TEXT NOT NULL DEFAULT '',
+                next_action TEXT NOT NULL DEFAULT '',
+                classification TEXT NOT NULL DEFAULT 'no_clear_next_step',
+                unclear INTEGER NOT NULL DEFAULT 0,
+                source TEXT NOT NULL DEFAULT 'llm',
+                upto_event_id INTEGER NOT NULL DEFAULT 0,
+                git_json TEXT,
+                updated_at INTEGER NOT NULL
+            );
+            INSERT INTO session_briefs (session_key, why_goal, updated_at)
+                VALUES ('claude:old', 'legacy brief', 1);
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        opened = db.open_db(path)
+        try:
+            version = opened.execute(
+                "SELECT value FROM meta WHERE key='schema_version'"
+            ).fetchone()["value"]
+            self.assertEqual(int(version), 4)
+            # The table exists and starts empty; legacy briefs are untouched.
+            self.assertIsNone(opened.execute(
+                "SELECT * FROM session_summaries"
+            ).fetchone())
+            brief = opened.execute(
+                "SELECT * FROM session_briefs WHERE session_key='claude:old'"
             ).fetchone()
-            self.assertIsNotNone(table)
+            self.assertEqual(brief["why_goal"], "legacy brief")
+            columns = {
+                row["name"] for row in opened.execute(
+                    "PRAGMA table_info(session_summaries)"
+                )
+            }
+            self.assertEqual(columns, {
+                "session_key", "title", "what", "story", "close_verdict",
+                "close_reason", "next_action", "source", "model",
+                "upto_event_id", "created_at", "updated_at",
+            })
         finally:
             opened.close()
 
 
-class AnalyzeBriefTest(LiveFixture):
+class SummaryCliTest(LiveFixture):
     def setUp(self):
         super().setUp()
         self.cfg.no_llm = False
@@ -414,28 +554,29 @@ class AnalyzeBriefTest(LiveFixture):
         self.cfg.llm_api_key = "ollama"
         self.cfg.llm_timeout = 2
 
-    def run_analyze(self, *args):
+    def run_cli(self, *args):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch("pase.cli.load_config", return_value=self.cfg):
             with redirect_stdout(out), redirect_stderr(err):
-                code = cli.main(["analyze", *args, "--no-sync"])
+                code = cli.main([*args, "--no-sync"])
         return code, out.getvalue(), err.getvalue()
 
-    def test_session_writes_a_brief_no_item_and_the_live_view_shows_it(self):
+    def test_summarize_session_writes_only_a_summary(self):
         conn = self.connect()
         now = int(time.time())
-        self.add_session(conn, "claude:analyze", activity=now - 30)
-        self.add_event(conn, "claude:analyze", "u1", "user",
+        self.add_session(conn, "claude:summarize", activity=now - 30,
+                         name="agent title")
+        self.add_event(conn, "claude:summarize", "u1", "user",
                        "Fix the login bug", now - 20)
         with mock.patch("urllib.request.urlopen",
                         return_value=FakeResponse(VALID)):
-            code, out, err = self.run_analyze(
-                "--session", "claude:analyze", "--json"
+            code, out, err = self.run_cli(
+                "summarize", "--session", "claude:summarize", "--json"
             )
         self.assertEqual(code, 0, err)
         payload = json.loads(out)["sessions"][0]
         self.assertTrue(payload["cached"])
-        self.assertIsNone(payload["saved_item"])
+        self.assertEqual(payload["title"], "Login fix")
         self.assertEqual(payload["next_action"], "Run pytest tests/test_auth.py")
 
         self.assertEqual(
@@ -444,25 +585,46 @@ class AnalyzeBriefTest(LiveFixture):
         self.assertEqual(
             conn.execute("SELECT COUNT(*) FROM snapshots").fetchone()[0], 0
         )
-        brief = conn.execute(
-            "SELECT * FROM session_briefs WHERE session_key='claude:analyze'"
+        summary = conn.execute(
+            "SELECT * FROM session_summaries "
+            "WHERE session_key='claude:summarize'"
         ).fetchone()
-        self.assertIsNotNone(brief)
-        self.assertEqual(brief["next_action"], "Run pytest tests/test_auth.py")
+        self.assertIsNotNone(summary)
+        self.assertEqual(summary["title"], "Login fix")
+        self.assertEqual(summary["next_action"], "Run pytest tests/test_auth.py")
 
-        discovered = [self.discovered("claude:analyze", activity=now - 30)]
+        discovered = [self.discovered("claude:summarize", activity=now - 30,
+                                      name="agent title")]
         with mock.patch("pase.sessions_ls.discover", return_value=discovered):
             view = live.build(conn, self.cfg, now=now)["sessions"][0]
+        self.assertEqual(view["title"], "Login fix")
         self.assertEqual(view["next_action"], "Run pytest tests/test_auth.py")
-        self.assertEqual(view["badges"], ["[analyzed]"])
+        self.assertEqual(view["badges"], ["[keep]"])
         self.assertFalse(view["stale"])
 
-        self.add_event(conn, "claude:analyze", "a2", "assistant",
-                       "New work after the brief.", now)
+        self.add_event(conn, "claude:summarize", "a2", "assistant",
+                       "New work after the summary.", now)
         with mock.patch("pase.sessions_ls.discover", return_value=discovered):
             stale = live.build(conn, self.cfg, now=now)["sessions"][0]
         self.assertTrue(stale["stale"])
-        self.assertEqual(stale["badges"], ["[stale]"])
+        self.assertEqual(stale["badges"], ["[keep]", "[stale]"])
+
+    def test_analyze_is_an_alias_for_summarize(self):
+        conn = self.connect()
+        now = int(time.time())
+        self.add_session(conn, "claude:alias", activity=now)
+        self.add_event(conn, "claude:alias", "u1", "user", "Fix it", now)
+        with mock.patch("urllib.request.urlopen",
+                        return_value=FakeResponse(VALID)):
+            code, out, err = self.run_cli(
+                "analyze", "--session", "claude:alias"
+            )
+        self.assertEqual(code, 0, err)
+        self.assertIn("title: Login fix", out)
+        self.assertIn("[keep]", out)
+        self.assertIsNotNone(conn.execute(
+            "SELECT * FROM session_summaries WHERE session_key='claude:alias'"
+        ).fetchone())
 
 
 class LiveTuiTest(LiveFixture):
@@ -472,13 +634,15 @@ class LiveTuiTest(LiveFixture):
         self.add_session(conn, "claude:tui", name="TUI live", activity=now - 30)
         self.add_event(conn, "claude:tui", "u1", "user",
                        "Show the live expansion", now - 20)
-        self.add_event(conn, "claude:tui", "a1", "assistant",
-                       "Expansion ready.", now - 10)
+        latest = self.add_event(conn, "claude:tui", "a1", "assistant",
+                                "Expansion ready.", now - 10)
+        self.save_summary(conn, "claude:tui", latest, title="TUI handoff",
+                          verdict="keep_open", next_action="run the TUI test")
         discovered = [self.discovered("claude:tui", "awaiting", "TUI live",
                                       activity=now - 30)]
         return conn, discovered
 
-    def test_default_tab_is_live_with_preview_and_tab_toggles(self):
+    def test_default_tab_is_live_with_summary_preview_and_tab_toggles(self):
         conn, discovered = self.seed()
         app = tui.PaseTui(conn, self.cfg)
         app.terminal = mock.Mock()
@@ -489,44 +653,49 @@ class LiveTuiTest(LiveFixture):
                 [v["key"] for v in app.live.views], ["claude:tui"]
             )
             preview = "\n".join(app.live.preview(
-                app.live.selected_view(), 100, False, 14
+                app.live.selected_view(), 100, False, 24
             ))
-            for expected in ("claude:tui", "why", "Show the live expansion",
-                             "last", "Expansion ready", "next", "git",
-                             "key", "transcript", "events"):
+            for expected in ("claude:tui", "what", "You fixed the login flow.",
+                             "story", "close", "Not yet", "next",
+                             "run the TUI test", "key", "transcript"):
                 self.assertIn(expected, preview)
+            for removed in ("git", "events", "last"):
+                self.assertNotIn(removed, preview)
+            self.assertIn("TUI handoff", app.live.views[0]["title"])
 
             app.handle("tab")
             self.assertEqual(app.tab, "returns")
             app.handle("v")
             self.assertEqual(app.tab, "live")
 
-    def test_r_analyzes_the_selected_live_session_and_refreshes(self):
+    def test_r_resummarizes_the_selected_live_session_and_refreshes(self):
         conn, discovered = self.seed()
         app = tui.PaseTui(conn, self.cfg)
         app.terminal = mock.Mock()
         latest = db.latest_event_id(conn, "claude:tui")
-        snapshot = SnapshotData(
-            why_goal="From the TUI", next_action="run the TUI test",
-            classification="awaiting_validation", source="llm",
-            upto_event_id=latest,
+        summary = SummaryData(
+            title="From the TUI", what="Refreshed from the TUI.",
+            story="A refreshed story.", close_verdict="keep_open",
+            close_reason="Still open.", next_action="run the TUI test",
+            source="llm", upto_event_id=latest,
         )
         with mock.patch("pase.sessions_ls.discover", return_value=discovered):
             app.refresh_all()
             with mock.patch("pase.tui.analysis.preflight"), \
-                    mock.patch("pase.tui.analysis.analyze_session",
-                               return_value=snapshot) as analyze, \
+                    mock.patch("pase.tui.summaries.summarize_session",
+                               return_value=summary) as summarize, \
                     mock.patch.object(app, "draw"):
                 app.handle("r")
-        analyze.assert_called_once()
-        brief = conn.execute(
-            "SELECT * FROM session_briefs WHERE session_key='claude:tui'"
+        summarize.assert_called_once()
+        row = conn.execute(
+            "SELECT * FROM session_summaries WHERE session_key='claude:tui'"
         ).fetchone()
-        self.assertIsNotNone(brief)
-        self.assertEqual(brief["next_action"], "run the TUI test")
+        self.assertIsNotNone(row)
+        self.assertEqual(row["title"], "From the TUI")
         self.assertEqual(app.live.selected_view()["next_action"],
                          "run the TUI test")
-        self.assertIn("analyzed claude:tui", app.state.message)
+        self.assertEqual(app.live.selected_view()["title"], "From the TUI")
+        self.assertIn("summarized claude:tui", app.state.message)
 
     def test_live_draw_is_width_safe_and_plain_without_color(self):
         conn, discovered = self.seed()
@@ -539,8 +708,8 @@ class LiveTuiTest(LiveFixture):
                 app.draw()
         text = app.terminal.write.call_args.args[0]
         self.assertIn("live", text)
-        self.assertIn("TUI live", text)
-        self.assertIn("Show the live expansion", text)
+        self.assertIn("TUI handoff", text)
+        self.assertIn("You fixed the login flow.", text)
         self.assertNotIn("\x1b[7m", text)
         rows = [
             tui.render_live_row(view, 100, color=False)
@@ -555,17 +724,17 @@ class LiveTuiTest(LiveFixture):
         row = tui.render_live_row({
             "key": "claude:narrow", "kind": "claude", "status": "awaiting",
             "project": "proj", "title": "Narrow title", "name": "Narrow title",
-            "age": "2m", "badges": ["[unanalyzed]"],
+            "age": "2m", "badges": ["[unsummarized]"],
             "item": {"id": "claude:narrow"},
         }, 50)
         self.assertIn("Narrow title", row)
-        self.assertNotIn("[unanalyzed]", row)
+        self.assertNotIn("[unsummarized]", row)
         self.assertLessEqual(tui.cell_width(row), 49)
 
         view = {
             "key": "claude:wide", "kind": "claude", "status": "awaiting",
             "project": "proj", "title": "Wide title", "name": "Wide title",
-            "age": "2m", "badges": ["[unanalyzed]"],
+            "age": "2m", "badges": ["[unsummarized]"],
             "item": {"id": "claude:wide"},
         }
         coloured = tui.render_live_row(view, 100, selected=True, color=True)
@@ -601,3 +770,26 @@ class DetailColourTest(unittest.TestCase):
         self.assertIn(live.EVENT_COLORS["assistant"], coloured)
         self.assertIn("Full security audit", coloured)
         self.assertIn("Why", coloured)
+
+    def test_summary_detail_sections_and_close_badge_are_coloured(self):
+        text = (
+            "claude:abc  claude  awaiting  2m  izar  [close]\n"
+            "  Landing page deploy\n"
+            "\n"
+            "What\n"
+            "  You deployed the landings.\n"
+            "\n"
+            "Story\n"
+            "  You validated them one by one.\n"
+            "\n"
+            "Close\n"
+            "  Safe to close — the last check finished.\n"
+            "\n"
+            "Next\n"
+            "  -\n"
+        )
+        coloured = live.colour_session_document(text, True)
+        self.assertIn(live.BADGE_COLORS["[close]"], coloured)
+        for label in ("What", "Story", "Close", "Next"):
+            self.assertIn(live.BOLD + live.TITLE_COLOR + label, coloured)
+        self.assertEqual(live.colour_session_document(text, False), text)

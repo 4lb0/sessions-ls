@@ -3,7 +3,8 @@
 # Every key below is optional. Environment variables win over this file.
 # `pase` (no command) is the expanded live `sessions-ls` list; `pase returns`
 # is the checkpoint list and `pase checkpoint "<next action>"` is the only thing
-# that creates an item. `pase analyze` caches a per-session brief (no items).
+# that creates an item. `pase summarize` (alias: `pase analyze`) caches a
+# conversation-only per-session summary (no items, no git, no tools).
 # Sync only discovers sessions and ingests transcript deltas by default.
 # Local Ollama defaults to a 2048-token context, so the digest is deliberately
 # small (6000 chars ≈ 1500 tokens). See pase/README.md to raise it.
@@ -67,13 +68,17 @@ max_rows = 5
 hide_working = true
 
 [live]
-# The live tab fills missing/stale briefs in the background once the first
-# frame is drawn. It never creates work items and never blocks keys/drawing.
+# The live tab summarizes pending sessions in the background once the first
+# frame is drawn. Summaries are conversation-only (no tools/git), never create
+# work items, and never block keys/drawing.
 # Set auto_analyze = false for a read-only TUI.
 auto_analyze = true
-# Also analyze a working session the first time (no brief yet). A stale brief
-# for a working session waits until that session stops.
+# How many of the least recently active sessions one open processes. The next
+# open continues with the following batch; completed summaries are not re-run.
+# `pase summarize --pending` uses the same cap, `--all` ignores it.
+summary_batch = 5
+# Legacy key, accepted for compatibility with older configs.
 auto_analyze_working = true
 # The same one-shot pass is available from a script:
-#   pase analyze --pending
+#   pase summarize --pending     (alias: pase analyze --pending)
 # Both share <state.db>.brief.lock and skip silently when the other is running.

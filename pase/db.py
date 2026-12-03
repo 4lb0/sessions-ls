@@ -13,7 +13,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 class SchemaError(RuntimeError):
@@ -158,6 +158,24 @@ CREATE TABLE IF NOT EXISTS session_briefs (
     git_json       TEXT,
     updated_at     INTEGER NOT NULL
 );
+
+-- v4: conversation-only handoff summaries. The live view reads these; the
+-- older ``session_briefs`` table is kept untouched as legacy data. Rows are a
+-- read-only cache and never create work items.
+CREATE TABLE IF NOT EXISTS session_summaries (
+    session_key    TEXT PRIMARY KEY,
+    title          TEXT NOT NULL DEFAULT '',
+    what           TEXT NOT NULL DEFAULT '',
+    story          TEXT NOT NULL DEFAULT '',
+    close_verdict  TEXT NOT NULL DEFAULT 'keep_open',
+    close_reason   TEXT NOT NULL DEFAULT '',
+    next_action    TEXT NOT NULL DEFAULT '',
+    source         TEXT NOT NULL DEFAULT 'llm',
+    model          TEXT NOT NULL DEFAULT '',
+    upto_event_id  INTEGER NOT NULL DEFAULT 0,
+    created_at     INTEGER NOT NULL,
+    updated_at     INTEGER NOT NULL
+);
 """
 
 
@@ -251,8 +269,9 @@ def _migrate(conn: sqlite3.Connection, version: int) -> None:
             "CREATE INDEX IF NOT EXISTS work_items_origin_idx "
             "ON work_items (origin, checkpoint_at DESC)"
         )
-    # v3 only adds ``session_briefs``; SCHEMA above creates it with
-    # IF NOT EXISTS, so no data migration is needed.
+    # v3 only added ``session_briefs`` and v4 adds ``session_summaries``;
+    # SCHEMA above creates both with IF NOT EXISTS, so no data migration is
+    # needed. Existing briefs stay readable as legacy rows.
 
 
 def seed_prompt_templates(conn: sqlite3.Connection) -> None:
@@ -435,6 +454,52 @@ def save_brief(
             int(snapshot.upto_event_id or 0),
             json.dumps(git, ensure_ascii=False),
             now_ts if now_ts is not None else now(),
+        ),
+    )
+    conn.commit()
+
+
+def get_summary(
+    conn: sqlite3.Connection, session_key: str
+) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM session_summaries WHERE session_key=?", (session_key,)
+    ).fetchone()
+
+
+def save_summary(
+    conn: sqlite3.Connection,
+    session_key: str,
+    summary,
+    now_ts: int | None = None,
+) -> None:
+    """Upsert the conversation summary for one session. Never touches items."""
+    ts = now_ts if now_ts is not None else now()
+    conn.execute(
+        "INSERT INTO session_summaries (session_key, title, what, story, "
+        "close_verdict, close_reason, next_action, source, model, "
+        "upto_event_id, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(session_key) DO UPDATE SET "
+        "title=excluded.title, what=excluded.what, story=excluded.story, "
+        "close_verdict=excluded.close_verdict, "
+        "close_reason=excluded.close_reason, "
+        "next_action=excluded.next_action, source=excluded.source, "
+        "model=excluded.model, upto_event_id=excluded.upto_event_id, "
+        "updated_at=excluded.updated_at",
+        (
+            session_key,
+            summary.title or "",
+            summary.what or "",
+            summary.story or "",
+            summary.close_verdict or "keep_open",
+            summary.close_reason or "",
+            summary.next_action or "",
+            summary.source or "llm",
+            summary.model or "",
+            int(summary.upto_event_id or 0),
+            ts,
+            ts,
         ),
     )
     conn.commit()

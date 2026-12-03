@@ -35,6 +35,22 @@ SOURCE_LLM = "llm"
 SOURCE_DETERMINISTIC = "deterministic"
 SOURCE_USER = "user"
 
+# Session summary close verdicts. ``safe_to_close`` is only ever assigned by the
+# conservative post-check, never just because the model said so.
+CLOSE_SAFE = "safe_to_close"
+CLOSE_KEEP = "keep_open"
+CLOSE_NEEDS_USER = "needs_user"
+CLOSE_VERDICTS = (CLOSE_SAFE, CLOSE_KEEP, CLOSE_NEEDS_USER)
+CLOSE_LABELS = {
+    CLOSE_SAFE: "[close]",
+    CLOSE_KEEP: "[keep]",
+    CLOSE_NEEDS_USER: "[needs you]",
+}
+
+# Statuses that ask the user a question or wait for approval. The live view
+# pins them first and never queues them for a summary.
+BLOCKED_STATUSES = ("question", "approval")
+
 # Work item lifecycle.
 ITEM_ACTIVE = "active"
 ITEM_DONE = "done"
@@ -116,3 +132,18 @@ class SnapshotData:
             "remaining": self.remaining,
             "next_action": self.next_action,
         }
+
+
+@dataclass
+class SummaryData:
+    """A conversation-only handoff note for one live session."""
+
+    title: str = ""
+    what: str = ""
+    story: str = ""
+    close_verdict: str = CLOSE_KEEP
+    close_reason: str = ""
+    next_action: str = ""
+    source: str = SOURCE_LLM
+    model: str = ""
+    upto_event_id: int = 0

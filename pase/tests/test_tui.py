@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import select
 import subprocess
@@ -856,6 +857,250 @@ class PtySmokeTest(PaseTest):
         self.assertEqual(code, 0, text)
         self.assertIn("\x1b[?1049l", text)
         self.assertNotIn("Traceback", text)
+
+
+@unittest.skipUnless(pty is not None, "pty is unavailable on this platform")
+class PtySummarySmokeTest(PaseTest):
+    """PTY smoke: auto summaries, human titles, blocked pin, detail, r, quit."""
+
+    def _read_until(self, master, proc, marker: bytes, deadline: float) -> bytes:
+        data = b""
+        while marker not in data and time.time() < deadline:
+            try:
+                ready, _, _ = select.select([master], [], [], 0.1)
+            except OSError:
+                break
+            if not ready:
+                if proc.poll() is not None:
+                    break
+                continue
+            try:
+                chunk = os.read(master, 8192)
+            except OSError:
+                break
+            if not chunk:
+                break
+            data += chunk
+        return data
+
+    def _seed(self, path: Path) -> list[dict]:
+        conn = db.open_db(path)
+        now = int(time.time())
+        sessions = []
+        try:
+            rows = []
+            for index in range(6):
+                rows.append((f"claude:s{index}", "awaiting",
+                             f"agent {index}", now - index * 10))
+            rows.append(("claude:blocked", "approval", "Blocked UI", now))
+            for key, status, name, activity in rows:
+                kind, sid = key.split(":", 1)
+                conn.execute(
+                    "INSERT INTO sessions (key, kind, session_id, name, cwd, "
+                    "project, tmux_target, tmux_pane, status, confirmed, "
+                    "transcript_kind, transcript_path, last_activity, "
+                    "last_seen, detached, analyzed_upto, created_at, "
+                    "updated_at) VALUES (?, ?, ?, ?, ?, 'proj', 'dev:1.0', "
+                    "'%1', ?, 1, 'jsonl', ?, ?, ?, 0, 0, ?, ?)",
+                    (key, kind, sid, name, str(self.tmp), status,
+                     str(self.tmp / f"{sid}.jsonl"), activity, now, now, now),
+                )
+                marker = "Q" if key == "claude:blocked" else key[-1]
+                events = [
+                    ("u1", "user", f"SESSION-{marker} build the thing"),
+                    ("a1", "assistant",
+                     f"SESSION-{marker} is done. All checks pass."),
+                    ("t1", "tool", "Bash: pytest -q secret-tool-output"),
+                ]
+                for event_id, kind2, text in events:
+                    conn.execute(
+                        "INSERT INTO events (session_key, event_id, ts, kind, "
+                        "role, text, tool, created_at) VALUES (?, ?, ?, ?, ?, "
+                        "?, NULL, ?)",
+                        (key, event_id, now, kind2, kind2, text, now),
+                    )
+                sessions.append({
+                    "kind": kind,
+                    "session_id": sid,
+                    "status": status,
+                    "name": name,
+                    "cwd": str(self.tmp),
+                    "last_activity": activity,
+                    "tmux": {"pane": "%1", "target": "dev:1.0"},
+                    "transcript": {
+                        "kind": "jsonl",
+                        "path": str(self.tmp / f"{sid}.jsonl"),
+                    },
+                })
+            conn.commit()
+        finally:
+            conn.close()
+        return sessions
+
+    def _spawn(self, sessions: list[dict]):
+        try:
+            master, slave = pty.openpty()
+        except (OSError, AttributeError):
+            self.skipTest("could not allocate a pty")
+        try:
+            fcntl.ioctl(
+                slave, _termios.TIOCSWINSZ,
+                struct.pack("HHHH", 30, 110, 0, 0),
+            )
+        except (OSError, AttributeError):
+            os.close(master)
+            os.close(slave)
+            self.skipTest("could not set the pty window size")
+
+        log = self.tmp / "backend.log"
+        backend = self.tmp / "fake-opencode"
+        backend.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, re, sys, time\n"
+            "prompt = sys.argv[-1]\n"
+            "match = re.search(r'SESSION-([A-Za-z0-9]+)', prompt)\n"
+            "marker = match.group(1) if match else '?'\n"
+            f"open({str(log)!r}, 'a').write(marker + '\\n')\n"
+            "time.sleep(0.2)\n"
+            "data = {\n"
+            "  'title': 'Handoff ' + marker,\n"
+            "  'what': 'What ' + marker + '.',\n"
+            "  'story': 'Story ' + marker + '. You fixed it. Checks pass.',\n"
+            "  'close_verdict': 'keep_open',\n"
+            "  'close_reason': 'The final check has not run.',\n"
+            "  'next_action': 'Run the final check.',\n"
+            "}\n"
+            "print(json.dumps({'type': 'text', 'part': "
+            "{'type': 'text', 'text': json.dumps(data)}}))\n"
+        )
+        backend.chmod(0o755)
+        config = self.tmp / "config.toml"
+        config.write_text(
+            "[llm]\n"
+            'backend = "opencode"\n'
+            f'opencode_bin = "{backend}"\n'
+            'model = "fake-model"\n'
+            "timeout = 10\n"
+            "[live]\n"
+            "auto_analyze = true\n"
+            "summary_batch = 5\n"
+        )
+        fake_ls = self.tmp / "pty-sessions-ls"
+        fake_ls.write_text(
+            "#!/usr/bin/env python3\nimport json\nprint(json.dumps(%r))\n"
+            % sessions
+        )
+        fake_ls.chmod(0o755)
+        env = dict(os.environ)
+        env.update({
+            "PASE_DB": str(self.tmp / "pty-state.db"),
+            "PASE_CONFIG": str(config),
+            "PASE_SESSIONS_LS": str(fake_ls),
+            "NO_COLOR": "1",
+            "TERM": "xterm-256color",
+        })
+        env.pop("PASE_NO_LLM", None)
+        self._seed(self.tmp / "pty-state.db")
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "pase", "tui"],
+            cwd=REPO, stdin=slave, stdout=slave, stderr=slave,
+            env=env, start_new_session=True,
+        )
+        os.close(slave)
+        return master, proc, log
+
+    def test_auto_summaries_blocked_pin_detail_refresh_and_quit(self):
+        master, proc, log = self._spawn(self._payload())
+        output = b""
+        try:
+            output += self._read_until(
+                master, proc, b"\x1b[?1049h", time.time() + 10
+            )
+            output += self._read_until(
+                master, proc, b"summarizing", time.time() + 10
+            )
+            # The five oldest summaries land; human titles replace agent names.
+            output += self._read_until(
+                master, proc, b"Handoff 1", time.time() + 15
+            )
+            output += self._read_until(
+                master, proc, b"summarized 5/5", time.time() + 15
+            )
+            text = output.decode("utf-8", "replace")
+            self.assertIn("\x1b[?1049h", text)
+            self.assertIn("summarizing", text)
+            self.assertIn("[needs you]", text)
+            self.assertIn("Blocked UI", text)
+            self.assertIn("Handoff 5", text)
+            self.assertIn("[keep]", text)
+            # The blocked session was pinned first and never summarized.
+            self.assertEqual(
+                (self.tmp / "backend.log").read_text().split().count("Q"), 0
+            )
+
+            # Open the detail of the unsummarized s0: no tool dump, no git.
+            os.write(master, b"j")
+            os.write(master, b"\x1b[C")
+            output += self._read_until(
+                master, proc, b"key: claude:s0", time.time() + 10
+            )
+            detail = output.decode("utf-8", "replace")
+            self.assertIn("What", detail)
+            self.assertIn("Close", detail)
+            self.assertIn("Next", detail)
+            self.assertNotIn("Last events", detail)
+            self.assertNotIn("Git", detail)
+            self.assertNotIn("secret-tool-output", detail)
+
+            # `r` re-summarizes the selected session (s0 is the sixth).
+            before = len((self.tmp / "backend.log").read_text().split())
+            os.write(master, b"r")
+            output += self._read_until(master, proc, b"Handoff 0", time.time() + 15)
+            after = len((self.tmp / "backend.log").read_text().split())
+            self.assertGreater(after, before)
+            self.assertIn("Handoff 0", output.decode("utf-8", "replace"))
+
+            os.write(master, b"q")
+            output += self._read_until(
+                master, proc, b"\x1b[?1049l", time.time() + 10
+            )
+            code = proc.wait(timeout=5)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            os.close(master)
+        text = output.decode("utf-8", "replace")
+        self.assertEqual(code, 0, text)
+        self.assertIn("\x1b[?1049l", text)
+        self.assertNotIn("Traceback", text)
+        markers = (self.tmp / "backend.log").read_text().split()
+        for expected in ("1", "2", "3", "4", "5"):
+            self.assertIn(expected, markers)
+        self.assertNotIn("Q", markers)
+
+    def _payload(self) -> list[dict]:
+        now = int(time.time())
+        sessions = []
+        for index in range(6):
+            sessions.append({
+                "kind": "claude", "session_id": f"s{index}",
+                "status": "awaiting", "name": f"agent {index}",
+                "cwd": str(self.tmp), "last_activity": now - index * 10,
+                "tmux": {"pane": "%1", "target": "dev:1.0"},
+                "transcript": {"kind": "jsonl",
+                               "path": str(self.tmp / f"s{index}.jsonl")},
+            })
+        sessions.append({
+            "kind": "claude", "session_id": "blocked", "status": "approval",
+            "name": "Blocked UI", "cwd": str(self.tmp),
+            "last_activity": now,
+            "tmux": {"pane": "%1", "target": "dev:1.0"},
+            "transcript": {"kind": "jsonl",
+                           "path": str(self.tmp / "blocked.jsonl")},
+        })
+        return sessions
+
 
 
 class ColourTest(unittest.TestCase):

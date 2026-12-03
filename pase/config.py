@@ -111,6 +111,8 @@ class Config:
     # has never been analyzed (once; a stale working brief waits until it stops).
     live_auto_analyze: bool = True
     live_auto_analyze_working: bool = True
+    # How many of the oldest pending sessions one TUI/CLI open summarizes.
+    live_summary_batch: int = 5
     color: bool = True
 
     planner_prompt: str = ""
@@ -292,6 +294,9 @@ def load_config(path: str | Path | None = None) -> Config:
                     "auto_analyze_working", Config.live_auto_analyze_working
                 )
             ),
+            live_summary_batch=int(
+                live_cfg.get("summary_batch", Config.live_summary_batch)
+            ),
         )
     except (AttributeError, TypeError, ValueError) as exc:
         raise ConfigError(f"{path}: invalid configuration ({exc})") from None
@@ -347,6 +352,10 @@ def load_config(path: str | Path | None = None) -> Config:
         cfg.live_auto_analyze = _env_bool("PASE_LIVE_AUTO_ANALYZE")  # type: ignore[assignment]
     if _env_bool("PASE_LIVE_AUTO_ANALYZE_WORKING") is not None:
         cfg.live_auto_analyze_working = _env_bool("PASE_LIVE_AUTO_ANALYZE_WORKING")  # type: ignore[assignment]
+    if os.environ.get("PASE_LIVE_SUMMARY_BATCH"):
+        value = _env_int("PASE_LIVE_SUMMARY_BATCH")
+        if value is not None:
+            cfg.live_summary_batch = value
     if os.environ.get("NO_COLOR") is not None or _env_bool("PASE_COLOR") is False:
         cfg.color = False
 
@@ -355,4 +364,5 @@ def load_config(path: str | Path | None = None) -> Config:
     cfg.llm_timeout = max(1.0, cfg.llm_timeout)
     cfg.llm_retry_seconds = max(0, cfg.llm_retry_seconds)
     cfg.llm_max_attempts = max(1, cfg.llm_max_attempts)
+    cfg.live_summary_batch = max(1, cfg.live_summary_batch)
     return cfg

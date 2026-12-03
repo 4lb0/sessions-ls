@@ -1,4 +1,4 @@
-"""`pase analyze`: selection, reporting, saving and failure isolation."""
+"""`pase summarize` (and its `analyze` alias): selection and reporting."""
 
 import io
 import json
@@ -8,23 +8,22 @@ import urllib.error
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from pase import analysis, cli, db, inbox
-from pase.models import SnapshotData
+from pase import cli, db, live
 
 from helpers import FakeResponse, PaseTest
 
 VALID = json.dumps({
-    "why_goal": "Fix the login bug",
-    "done": "Added a regression test",
-    "decisions": "Kept the session format",
-    "remaining": "Run the full suite",
+    "title": "Login fix",
+    "what": "You fixed the login bug and added a regression test.",
+    "story": ("You inspected the auth module. The session check was inverted. "
+              "You corrected it and added a test."),
+    "close_verdict": "keep_open",
+    "close_reason": "The full suite still has to run.",
     "next_action": "Run pytest tests/test_auth.py",
-    "classification": "awaiting_validation",
-    "unclear": False,
 })
 
 
-class AnalyzeCommandTest(PaseTest):
+class SummaryCommandTest(PaseTest):
     def setUp(self):
         super().setUp()
         self.cfg.no_llm = False
@@ -34,69 +33,92 @@ class AnalyzeCommandTest(PaseTest):
         self.cfg.llm_api_key = "ollama"
         self.cfg.llm_timeout = 2
 
-    def synced(self, *specs):
-        sessions = [
-            self.claude_session(sid=sid, status=status)
-            for sid, status in specs
-        ]
-        self.run_sync(sessions, analyze=False)
-        return sessions
+    def session(self, conn, sid: str, status: str = "awaiting",
+                activity: int | None = None) -> str:
+        key = f"claude:{sid}"
+        now = int(time.time())
+        conn.execute(
+            "INSERT INTO sessions (key, kind, session_id, name, cwd, project, "
+            "status, confirmed, transcript_kind, transcript_path, "
+            "last_activity, last_seen, detached, analyzed_upto, created_at, "
+            "updated_at) VALUES (?, 'claude', ?, ?, '/tmp/proj', 'proj', ?, 1, "
+            "'jsonl', '/tmp/t', ?, ?, 0, 0, ?, ?)",
+            (key, sid, sid, status,
+             activity if activity is not None else now, now, now, now),
+        )
+        conn.execute(
+            "INSERT INTO events (session_key, event_id, ts, kind, role, text, "
+            "tool, created_at) VALUES (?, 'u1', ?, 'user', 'user', ?, NULL, ?)",
+            (key, now, f"Fix {sid}", now),
+        )
+        conn.commit()
+        return key
 
-    def run_analyze(self, *args):
+    def run_cli(self, *args):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch("pase.cli.load_config", return_value=self.cfg):
             with redirect_stdout(out), redirect_stderr(err):
-                code = cli.main(["analyze", *args, "--no-sync"])
+                code = cli.main([*args, "--no-sync"])
         return code, out.getvalue(), err.getvalue()
 
-    def test_no_open_sessions_never_calls_the_model(self):
+    def test_no_pending_never_calls_the_model(self):
+        self.connect()
         with mock.patch("urllib.request.urlopen") as urlopen:
-            code, out, _err = self.run_analyze()
+            code, out, _err = self.run_cli("summarize")
         self.assertEqual(code, 0)
-        self.assertIn("No open sessions to analyze", out)
+        self.assertIn("No pending sessions", out)
         urlopen.assert_not_called()
 
-    def test_default_selection_is_attention_statuses_only(self):
-        self.synced(("wait", "awaiting"), ("busy", "working"))
+    def test_default_selection_includes_working_and_skips_blocked(self):
+        conn = self.connect()
+        self.session(conn, "wait", "awaiting")
+        self.session(conn, "busy", "working")
+        self.session(conn, "ask", "question")
         with mock.patch("urllib.request.urlopen",
                         return_value=FakeResponse(VALID)) as urlopen:
-            code, out, _err = self.run_analyze()
-        self.assertEqual(code, 0)
-        self.assertEqual(urlopen.call_count, 1)
-        self.assertIn("claude:wait", out)
-        self.assertNotIn("claude:busy", out)
-
-    def test_all_includes_working_sessions(self):
-        self.synced(("wait", "awaiting"), ("busy", "working"))
-        with mock.patch("urllib.request.urlopen",
-                        return_value=FakeResponse(VALID)) as urlopen:
-            code, out, _err = self.run_analyze("--all")
+            code, out, _err = self.run_cli("summarize")
         self.assertEqual(code, 0)
         self.assertEqual(urlopen.call_count, 2)
         self.assertIn("claude:wait", out)
         self.assertIn("claude:busy", out)
+        self.assertNotIn("claude:ask", out)
+
+    def test_all_is_an_explicit_no_cap_path(self):
+        conn = self.connect()
+        now = int(time.time())
+        for index in range(7):
+            self.session(conn, f"s{index}", activity=now - index)
+        with mock.patch("urllib.request.urlopen",
+                        return_value=FakeResponse(VALID)) as urlopen:
+            code, _out, _err = self.run_cli("summarize", "--all")
+        self.assertEqual(code, 0)
+        self.assertEqual(urlopen.call_count, 7)
 
     def test_session_selects_one_by_key_or_bare_id(self):
-        self.synced(("one", "awaiting"), ("two", "awaiting"))
+        conn = self.connect()
+        self.session(conn, "one")
+        self.session(conn, "two")
         for ref in ("claude:two", "two"):
             with mock.patch("urllib.request.urlopen",
                             return_value=FakeResponse(VALID)) as urlopen:
-                code, out, _err = self.run_analyze("--session", ref)
+                code, out, _err = self.run_cli("summarize", "--session", ref)
             self.assertEqual(code, 0)
             self.assertEqual(urlopen.call_count, 1)
             self.assertIn("claude:two", out)
             self.assertNotIn("claude:one", out)
 
     def test_unknown_session_is_an_error(self):
-        self.synced(("one", "awaiting"))
+        self.session(self.connect(), "one")
         with mock.patch("urllib.request.urlopen") as urlopen:
-            code, _out, err = self.run_analyze("--session", "nope")
+            code, _out, err = self.run_cli("summarize", "--session", "nope")
         self.assertEqual(code, 1)
         self.assertIn("no such session", err)
         urlopen.assert_not_called()
 
     def test_missing_deepseek_key_fails_once_before_any_model_call(self):
-        self.synced(("one", "awaiting"), ("two", "awaiting"))
+        conn = self.connect()
+        self.session(conn, "one")
+        self.session(conn, "two")
         self.cfg.llm_backend = "deepseek"
         self.cfg.llm_base_url = "https://api.deepseek.com"
         self.cfg.llm_model = "deepseek-flash"
@@ -105,176 +127,125 @@ class AnalyzeCommandTest(PaseTest):
         with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": ""},
                              clear=False), \
                 mock.patch("pase.analysis._chat") as chat:
-            code, _out, err = self.run_analyze()
+            code, _out, err = self.run_cli("summarize")
         self.assertEqual(code, 1)
         self.assertEqual(err.count("DEEPSEEK_API_KEY is not set"), 1, err)
         chat.assert_not_called()
 
     def test_missing_opencode_binary_fails_once(self):
-        self.synced(("one", "awaiting"), ("two", "awaiting"))
+        conn = self.connect()
+        self.session(conn, "one")
+        self.session(conn, "two")
         self.cfg.llm_backend = "opencode"
         self.cfg.opencode_bin = "/nonexistent/opencode"
         with mock.patch("pase.analysis._chat") as chat:
-            code, _out, err = self.run_analyze()
+            code, _out, err = self.run_cli("summarize")
         self.assertEqual(code, 1)
         self.assertEqual(err.count("opencode CLI not found"), 1, err)
         chat.assert_not_called()
 
-    def test_json_report_has_the_snapshot_fields(self):
-        self.synced(("wait", "awaiting"))
+    def test_json_report_has_the_summary_fields(self):
+        self.session(self.connect(), "wait")
         with mock.patch("urllib.request.urlopen",
                         return_value=FakeResponse(VALID)):
-            code, out, _err = self.run_analyze("--json")
+            code, out, _err = self.run_cli("summarize", "--json")
         self.assertEqual(code, 0)
         report = json.loads(out)
         self.assertEqual(report["count"], 1)
         self.assertEqual(report["failed"], 0)
         self.assertEqual(report["backend"], "ollama")
         item = report["sessions"][0]
-        for field in ("key", "project", "status", "why", "done", "decisions",
-                      "remaining", "next_action", "classification",
-                      "saved_item"):
+        for field in ("key", "project", "status", "title", "what", "story",
+                      "close_verdict", "close_reason", "next_action",
+                      "cached"):
             self.assertIn(field, item)
         self.assertEqual(item["key"], "claude:wait")
-        self.assertIn("Fix the login bug", item["why"])
+        self.assertEqual(item["title"], "Login fix")
         self.assertEqual(item["next_action"], "Run pytest tests/test_auth.py")
-        self.assertIsNone(item["saved_item"])
+        self.assertNotIn("saved_item", item)
 
-    def test_analysis_caches_a_brief_and_creates_no_work_items(self):
-        self.synced(("wait", "awaiting"))
+    def test_summary_caches_without_creatings_items_or_snapshots(self):
+        conn = self.connect()
+        self.session(conn, "wait")
         with mock.patch("urllib.request.urlopen",
                         return_value=FakeResponse(VALID)):
-            code, out, _err = self.run_analyze("--save", "--json")
+            code, out, _err = self.run_cli("summarize", "--json")
             self.assertEqual(code, 0)
             payload = json.loads(out)["sessions"][0]
             self.assertTrue(payload["cached"])
-            self.assertIsNone(payload["saved_item"])
 
-            code, out, _err = self.run_analyze("--save", "--json")
+            code, out, _err = self.run_cli("summarize", "--json")
             self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out)["count"], 0)
 
-        conn = self.connect()
         self.assertEqual(
             conn.execute("SELECT COUNT(*) FROM work_items").fetchone()[0], 0
         )
         self.assertEqual(
             conn.execute("SELECT COUNT(*) FROM snapshots").fetchone()[0], 0
         )
-        briefs = conn.execute(
-            "SELECT * FROM session_briefs WHERE session_key='claude:wait'"
-        ).fetchall()
-        self.assertEqual(len(briefs), 1)
-        self.assertEqual(briefs[0]["source"], "llm")
-        self.assertEqual(briefs[0]["next_action"], "Run pytest tests/test_auth.py")
-        self.assertGreater(briefs[0]["upto_event_id"], 0)
+        row = conn.execute(
+            "SELECT * FROM session_summaries WHERE session_key='claude:wait'"
+        ).fetchone()
+        self.assertEqual(row["source"], "llm")
+        self.assertEqual(row["title"], "Login fix")
+        self.assertEqual(row["next_action"], "Run pytest tests/test_auth.py")
+        self.assertGreater(row["upto_event_id"], 0)
+        self.assertGreater(row["created_at"], 0)
 
-    def test_analysis_caches_a_brief_without_overwriting_a_checkpoint(self):
-        ds = self.synced(("cp", "awaiting"))[0]
+    def test_summary_does_not_touch_a_checkpoint_snapshot(self):
         conn = self.connect()
-        now = int(time.time())
-        item = db.create_work_item(
-            conn, why_goal="user checkpoint", now_ts=now,
-            origin="checkpoint", cwd=ds.cwd, project="proj",
-            checkpoint_at=now,
-        )
-        conn.execute(
-            "UPDATE sessions SET work_item_id=? WHERE key=?", (item, ds.key)
-        )
+        key = self.session(conn, "cp")
+        item = db.create_work_item(conn, why_goal="user checkpoint")
+        conn.execute("UPDATE sessions SET work_item_id=? WHERE key=?",
+                     (item, key))
         conn.commit()
+        from pase.models import SnapshotData
+        from pase import analysis
         analysis.insert_snapshot(
-            conn, item, ds.key,
-            SnapshotData(
-                why_goal="user checkpoint", done="", decisions="",
-                remaining="keep going", next_action="keep the checkpoint",
-                classification="incomplete", source="user",
-            ),
+            conn, item, key,
+            SnapshotData(why_goal="user checkpoint", next_action="keep it",
+                         classification="incomplete", source="user"),
         )
-
         with mock.patch("urllib.request.urlopen",
                         return_value=FakeResponse(VALID)):
-            code, out, _err = self.run_analyze("--save", "--json")
-        self.assertEqual(code, 0)
-        payload = json.loads(out)["sessions"][0]
-        self.assertTrue(payload["cached"])
-        self.assertIsNone(payload["saved_item"])
-
+            code, _out, err = self.run_cli("summarize", "--session", key)
+        self.assertEqual(code, 0, err)
         rows = conn.execute(
             "SELECT * FROM snapshots WHERE work_item_id=?", (item,)
         ).fetchall()
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["source"], "user")
-        self.assertEqual(rows[0]["why_goal"], "user checkpoint")
-        self.assertEqual(rows[0]["next_action"], "keep the checkpoint")
-        brief = conn.execute(
-            "SELECT * FROM session_briefs WHERE session_key=?", (ds.key,)
-        ).fetchone()
-        self.assertIsNotNone(brief)
-
-        # The live view prefers the checkpoint's next action over the brief.
-        from pase import live
-        from pase.models import DiscoveredSession
-        discovered = DiscoveredSession(
-            kind="claude", session_id="cp", status="awaiting",
-            name="cp", cwd=ds.cwd, last_activity=ds.last_activity,
-            transcript_kind="jsonl", transcript_path=ds.transcript_path,
-        )
-        with mock.patch("pase.sessions_ls.discover",
-                        return_value=[discovered]):
-            view = live.build(conn, self.cfg)["sessions"][0]
-        self.assertEqual(view["next_action"], "keep the checkpoint")
-        self.assertIn("[checkpoint]", view["badges"])
-
-    def test_analysis_leaves_a_legacy_session_item_alone(self):
-        ds = self.synced(("legacy", "awaiting"))[0]
-        conn = self.connect()
-        legacy = db.create_work_item(conn, now_ts=int(time.time()))
-        conn.execute(
-            "UPDATE sessions SET work_item_id=? WHERE key=?", (legacy, ds.key)
-        )
-        conn.commit()
-
-        with mock.patch("urllib.request.urlopen",
-                        return_value=FakeResponse(VALID)):
-            code, out, _err = self.run_analyze("--save", "--json")
-        self.assertEqual(code, 0)
-        self.assertIsNone(json.loads(out)["sessions"][0]["saved_item"])
-        self.assertEqual(
-            conn.execute(
-                "SELECT COUNT(*) FROM snapshots WHERE work_item_id=?",
-                (legacy,),
-            ).fetchone()[0],
-            0,
-        )
-        self.assertEqual(
-            conn.execute(
-                "SELECT COUNT(*) FROM session_briefs WHERE session_key=?",
-                (ds.key,),
-            ).fetchone()[0],
-            1,
-        )
+        self.assertEqual(rows[0]["next_action"], "keep it")
 
     def test_failure_is_isolated_to_one_session(self):
-        self.synced(("one", "awaiting"), ("two", "awaiting"))
+        conn = self.connect()
+        now = int(time.time())
+        self.session(conn, "one", activity=now - 10)
+        self.session(conn, "two", activity=now - 5)
         with mock.patch("urllib.request.urlopen", side_effect=[
-            urllib.error.URLError("connection refused"),
-            FakeResponse(VALID),
+            FakeResponse("not a summary"),  # first session, first attempt
+            FakeResponse("still not a summary"),  # first session, retry
+            FakeResponse(VALID),  # second session
         ]):
-            code, out, err = self.run_analyze()
+            code, out, err = self.run_cli("summarize")
         self.assertEqual(code, 0)
         self.assertIn("claude:one", err)
         self.assertIn("claude:two", out)
-        self.assertIn("Fix the login bug", out)
+        self.assertIn("Login fix", out)
 
     def test_all_sessions_failing_exits_one(self):
-        self.synced(("one", "awaiting"), ("two", "awaiting"))
+        conn = self.connect()
+        self.session(conn, "one")
+        self.session(conn, "two")
         with mock.patch("urllib.request.urlopen",
-                        side_effect=urllib.error.URLError("down")):
-            code, out, _err = self.run_analyze()
+                        side_effect=lambda *a, **k: FakeResponse("garbage")):
+            code, out, _err = self.run_cli("summarize")
         self.assertEqual(code, 1)
         self.assertEqual(out.count("error:"), 2)
 
     def test_backend_and_model_flags_override_the_config(self):
-        self.synced(("wait", "awaiting"))
+        self.session(self.connect(), "wait")
         captured = {}
 
         def fake_urlopen(request, timeout=None):
@@ -286,27 +257,31 @@ class AnalyzeCommandTest(PaseTest):
         with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "sk-test"}):
             with mock.patch("urllib.request.urlopen",
                             side_effect=fake_urlopen):
-                code, _out, _err = self.run_analyze(
-                    "--backend", "deepseek", "--model", "deepseek-v4-pro"
+                code, _out, _err = self.run_cli(
+                    "summarize", "--backend", "deepseek",
+                    "--model", "deepseek-v4-pro",
                 )
         self.assertEqual(code, 0)
         self.assertEqual(captured["url"],
                          "https://api.deepseek.com/chat/completions")
         self.assertEqual(captured["body"]["model"], "deepseek-v4-pro")
         self.assertEqual(captured["auth"], "Bearer sk-test")
+        schema = captured["body"]["response_format"]["json_schema"]
+        self.assertEqual(schema["name"], "session_summary")
+        self.assertIn("title", schema["schema"]["properties"])
 
     def test_disabled_llm_fails_clearly_without_a_request(self):
-        self.synced(("wait", "awaiting"))
+        self.session(self.connect(), "wait")
         self.cfg.no_llm = True
         with mock.patch("urllib.request.urlopen") as urlopen:
-            code, _out, err = self.run_analyze()
+            code, _out, err = self.run_cli("summarize")
         self.assertEqual(code, 1)
         self.assertIn("LLM is disabled", err)
         urlopen.assert_not_called()
 
-    def test_sessions_without_a_session_id_are_skipped_with_a_warning(self):
-        self.synced(("good", "awaiting"))
+    def test_sessions_without_a_session_id_are_not_queried(self):
         conn = self.connect()
+        self.session(conn, "good")
         now = int(time.time())
         conn.execute(
             "INSERT INTO sessions (key, kind, session_id, name, cwd, project, "
@@ -318,7 +293,27 @@ class AnalyzeCommandTest(PaseTest):
         conn.commit()
         with mock.patch("urllib.request.urlopen",
                         return_value=FakeResponse(VALID)) as urlopen:
-            code, _out, err = self.run_analyze()
-        self.assertEqual(code, 0)
+            code, _out, err = self.run_cli("summarize")
+        self.assertEqual(code, 0, err)
         self.assertEqual(urlopen.call_count, 1)
-        self.assertIn("no session_id", err)
+        self.assertIsNone(db.get_summary(conn, "claude:blank"))
+
+    def test_analyze_alias_uses_the_same_selection(self):
+        conn = self.connect()
+        self.session(conn, "alias")
+        with mock.patch("urllib.request.urlopen",
+                        return_value=FakeResponse(VALID)) as urlopen:
+            code, out, err = self.run_cli("analyze", "--pending", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(urlopen.call_count, 1)
+        self.assertIn("Login fix", out)
+        self.assertIsNotNone(db.get_summary(conn, "claude:alias"))
+
+    def test_lock_holder_is_skipped_silently(self):
+        self.session(self.connect(), "one")
+        with live.BriefLock(self.cfg), \
+                mock.patch("urllib.request.urlopen") as urlopen:
+            code, out, err = self.run_cli("summarize")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "")
+        urlopen.assert_not_called()

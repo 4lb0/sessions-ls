@@ -16,12 +16,20 @@ from __future__ import annotations
 import os
 import re
 import sys
+import textwrap
 import threading
 import time
 from pathlib import Path
 
-from . import analysis, db, gitinfo, sessions_ls, sync
-from .models import ATTENTION_STATUSES, SOURCE_LLM
+from . import analysis, db, gitinfo, preprocess, sessions_ls, summaries, sync
+from .models import (
+    ATTENTION_STATUSES,
+    BLOCKED_STATUSES,
+    CLOSE_KEEP,
+    CLOSE_LABELS,
+    CLOSE_SAFE,
+    SOURCE_LLM,
+)
 from .readers.base import clean_text
 
 CHECKPOINT_ORIGIN = "checkpoint"
@@ -53,10 +61,15 @@ EVENT_COLORS = {
     "user": "\x1b[33m",
 }
 BADGE_COLORS = {
+    "[close]": "\x1b[32m",
+    "[keep]": "\x1b[33m",
+    "[needs you]": "\x1b[1;31m",
+    "[unsummarized]": "\x1b[33m",
+    "[stale]": DIM,
+    # Legacy brief badges (older rows/tests).
     "[analyzed]": "\x1b[36m",
     "[unanalyzed]": "\x1b[33m",
     "[checkpoint]": "\x1b[32m",
-    "[stale]": DIM,
     "[legacy]": DIM,
 } 
 
@@ -121,8 +134,8 @@ def colour_session_document(text: str, color: bool = True) -> str:
         tail = ""
         if base.startswith("Brief  ["):
             base, tail = base[:5], base[5:]
-        if base in {"Why", "Last events", "Checkpoint", "Brief", "Git",
-                    "Session"}:
+        if base in {"What", "Story", "Close", "Next", "Why", "Last events",
+                    "Checkpoint", "Brief", "Git", "Session"}:
             painted = _paint(base, BOLD + TITLE_COLOR, True)
             if tail:
                 painted += "  " + _paint(
@@ -195,6 +208,16 @@ def _clean(text, limit: int = LAST_LIMIT) -> str:
     return clean_text(text or "", limit)
 
 
+def _conversation_from(row, limit: int = LAST_LIMIT) -> str:
+    """One event's conversation-only text (payloads/boilerplate removed)."""
+    if row is None:
+        return ""
+    entries = preprocess.conversation_entries([row])
+    if not entries:
+        return ""
+    return _truncate(entries[0][1], limit)
+
+
 def _project(cwd: str, project: str | None = None) -> str:
     project = (project or "").strip()
     if project:
@@ -205,6 +228,14 @@ def _project(cwd: str, project: str | None = None) -> str:
 
 def _basename(cwd: str) -> str:
     return os.path.basename((cwd or "").rstrip("/"))
+
+
+def _row_value(row, key: str, default=""):
+    try:
+        value = row[key]
+    except (KeyError, IndexError, TypeError):
+        return default
+    return default if value is None else value
 
 
 # --------------------------------------------------------------------------
@@ -282,15 +313,12 @@ def _session_view(
     last_tool = events["last_tool"]
 
     checkpoint = _checkpoint_snapshot(conn, work_item_id)
-    brief = db.get_brief(conn, key)
     checkpoint_next = (checkpoint["next_action"] or "").strip() if checkpoint else ""
-    brief_next = (brief["next_action"] or "").strip() if brief is not None else ""
+    summary = db.get_summary(conn, key)
 
-    why = _clean(first_user["text"], WHY_LIMIT) if first_user is not None else ""
+    why = _conversation_from(first_user, WHY_LIMIT)
     if not why and checkpoint is not None:
         why = _clean(checkpoint["why_goal"], WHY_LIMIT)
-    if not why and brief is not None:
-        why = _clean(brief["why_goal"], WHY_LIMIT)
 
     if status == "working":
         # During a turn, the most recent action is more useful than an older
@@ -313,27 +341,45 @@ def _session_view(
         last_label = ""
         last_text = ""
     last_age = _event_age(last_event, last_activity) if last_event else ""
+    assistant_text = _conversation_from(last_assistant, LAST_LIMIT)
 
-    if checkpoint_next:
-        next_action, next_source = checkpoint_next, "checkpoint"
-    elif brief_next:
-        next_action, next_source = brief_next, "brief"
+    original_title = (name or "").strip() or _basename(cwd) or key
+    blocked = (status or "") in BLOCKED_STATUSES
+    if summary is not None:
+        title = (summary["title"] or "").strip() or original_title
+        what = (summary["what"] or "").strip() or why or assistant_text
+        story = (summary["story"] or "").strip() or assistant_text
+        close_verdict = (summary["close_verdict"] or CLOSE_KEEP).strip()
+        close_reason = (summary["close_reason"] or "").strip()
+        next_action = (summary["next_action"] or "").strip()
+        next_source = "summary"
+        summarized = True
     else:
-        next_action, next_source = "", None
+        title = original_title
+        # While unsummarized, use the deterministic conversation-only why/last.
+        what = why or assistant_text
+        story = assistant_text
+        close_verdict = ""
+        close_reason = ""
+        next_action, next_source = (
+            (checkpoint_next, "checkpoint") if checkpoint_next else ("", None)
+        )
+        summarized = False
 
     latest_event = db.latest_event_id(conn, key)
     stale = bool(
-        brief is not None and latest_event > int(brief["upto_event_id"] or 0)
+        summary is not None
+        and latest_event > int(summary["upto_event_id"] or 0)
     )
     badges: list[str] = []
-    if checkpoint_next:
-        badges.append("[checkpoint]")
-    if brief is None:
-        badges.append("[unanalyzed]")
-    elif stale:
-        badges.append("[stale]")
+    if blocked:
+        badges.append("[needs you]")
+    elif not summarized:
+        badges.append("[unsummarized]")
     else:
-        badges.append("[analyzed]")
+        badges.append(CLOSE_LABELS.get(close_verdict, "[keep]"))
+        if stale:
+            badges.append("[stale]")
 
     cache_key = cwd or ""
     if cache_key not in git_cache:
@@ -348,7 +394,6 @@ def _session_view(
             "age": _event_age(event, last_activity),
         })
 
-    title = (name or "").strip() or _basename(cwd) or key
     return {
         "key": key,
         "kind": kind,
@@ -356,11 +401,18 @@ def _session_view(
         "status": status or "unknown",
         "name": (name or "").strip(),
         "title": title,
+        "original_title": original_title,
         "project": _project(cwd, project),
         "cwd": cwd or "",
         "age": human_age(last_activity, now),
         "last_activity": last_activity,
         "why": why,
+        "what": what,
+        "story": story,
+        "close_verdict": close_verdict,
+        "close_reason": close_reason,
+        "close_label": CLOSE_LABELS.get(close_verdict, ""),
+        "close_text": summaries.close_text(summary),
         "last": {
             "label": last_label,
             "text": last_text,
@@ -372,9 +424,25 @@ def _session_view(
         "git_label": gitinfo.summary_line(git),
         "badges": badges,
         "checkpoint": bool(checkpoint_next),
-        "analyzed": brief is not None,
+        "summarized": summarized,
+        "analyzed": summarized,
         "stale": stale,
         "recent": recent,
+        "summary": {
+            "title": title,
+            "what": what,
+            "story": story,
+            "close_verdict": close_verdict,
+            "close_reason": close_reason,
+            "next_action": next_action,
+            "stale": stale,
+            "updated_at": (
+                int(summary["updated_at"] or 0) if summary is not None else 0
+            ),
+            "upto_event_id": (
+                int(summary["upto_event_id"] or 0) if summary is not None else 0
+            ),
+        },
         "tmux_target": tmux_target or "",
         "tmux_pane": tmux_pane or "",
         "transcript_kind": transcript_kind,
@@ -469,6 +537,15 @@ def build(conn, cfg, now: float | None = None) -> dict:
         for row in rows:
             views.append(_view_from_row(conn, row, now, git_cache))
 
+    # A question/approval must never be hidden or delayed by generated notes.
+    # Stable partition: blocked rows move first, everything else keeps the
+    # sessions-ls order.
+    if any(view["status"] in BLOCKED_STATUSES for view in views):
+        views = (
+            [v for v in views if v["status"] in BLOCKED_STATUSES]
+            + [v for v in views if v["status"] not in BLOCKED_STATUSES]
+        )
+
     return {
         "generated_at": int(now),
         "source": source,
@@ -511,27 +588,18 @@ def render(views: dict) -> str:
             f"{view['status']:<{status_w}}  "
             f"{view['age']:>4}  {view['title']}"
         )
-        lines.append(head.rstrip())
-        lines.append("  why: " + (_truncate(view["why"], 110) or "-"))
-        last = view["last"]
-        if last["label"]:
-            last_line = f"{last['label']}: {_truncate(last['text'], 100)}"
-            if last["age"]:
-                last_line += f" ({last['age']})"
-        else:
-            last_line = "-"
-        lines.append("  last: " + last_line)
-        next_line = _truncate(view["next_action"], 100) or "-"
         if view["badges"]:
-            next_line += "  " + " ".join(view["badges"])
-        lines.append("  next: " + next_line)
-        if view["git"].get("available"):
-            lines.append("  git: " + view["git_label"])
-    if any("[unanalyzed]" in v["badges"] for v in sessions):
+            head += "  " + " ".join(view["badges"])
+        lines.append(head.rstrip())
+        # One line of human context; the full summary lives in `pase show`.
+        what = view.get("what") or view.get("why") or view["last"]["text"]
+        lines.append("  what: " + (_truncate(what, 130) or "-"))
+    if any("[unsummarized]" in v["badges"] for v in sessions):
         lines.append("")
         lines.append(
-            "  fill next actions: open `pase tui` (automatic), run "
-            "`pase analyze --pending`, or press r on a session"
+            "  summaries: open `pase tui` (automatic), run "
+            "`pase summarize --pending`, or `pase show <session>` for the "
+            "stored conversation"
         )
     return "\n".join(lines)
 
@@ -551,15 +619,30 @@ def views_json(views: dict) -> dict:
     }
 
 
+def _paragraph(text: str, width: int = 96) -> list[str]:
+    """Indented, wrapped prose for the detail view; never a tool dump."""
+    text = _truncate(text, 4000)
+    if not text:
+        return ["  -"]
+    return textwrap.wrap(
+        text, width=max(20, width), initial_indent="  ",
+        subsequent_indent="  ", break_long_words=False,
+        break_on_hyphens=False,
+    ) or ["  -"]
+
+
 def render_session_show(
     conn, cfg, session, now: float | None = None, limit: int = 12
 ) -> str:
-    """Full expansion for one tracked session (``pase show <session>``)."""
+    """Full human summary for one tracked session (``pase show <session>``).
+
+    The detail is conversation-only: no tool dumps, no recent-event tail and no
+    git state. While a session is unsummarized the deterministic why/last
+    fallback is shown with an explicit ``[unsummarized]`` marker.
+    """
     now = time.time() if now is None else now
     row = session
     view = _view_from_row(conn, row, now, {})
-    checkpoint = _checkpoint_snapshot(conn, row["work_item_id"])
-    brief = db.get_brief(conn, row["key"])
 
     lines = [
         f"{view['key']}  {view['kind']}  {view['status']}  {view['age']}"
@@ -569,39 +652,44 @@ def render_session_show(
         lines[0] += "  " + " ".join(view["badges"])
     lines.append(f"  {view['title']}")
     lines.append("")
-    lines.append("Why")
-    lines.append(f"  {view['why'] or '(unknown)'}")
-    lines.append("")
-    lines.append("Last events")
-    events = conn.execute(
-        "SELECT * FROM events WHERE session_key=? "
-        "AND kind IN ('user', 'assistant', 'tool') AND text<>'' "
-        "ORDER BY id DESC LIMIT ?",
-        (row["key"], max(1, limit)),
-    ).fetchall()
-    if not events:
-        lines.append("  (no stored events yet — run `pase sync`)")
-    for event in reversed(events):
-        stamp = ""
-        if event["ts"]:
-            stamp = time.strftime("%H:%M", time.localtime(event["ts"])) + " "
-        label = "you" if event["kind"] == "user" else event["kind"]
-        lines.append(f"  {stamp}{label}: {_truncate(_clean(event['text'], 220), 160)}")
 
-    if checkpoint is not None:
-        lines.append("")
-        lines.append("Checkpoint")
-        lines.extend(_snapshot_lines(checkpoint))
-    if brief is not None:
-        lines.append("")
-        lines.append("Brief" + ("  [stale]" if view["stale"] else ""))
-        lines.extend(_snapshot_lines(brief))
-
+    lines.append("What")
+    lines.extend(_paragraph(view.get("what") or view.get("why")))
     lines.append("")
-    lines.append("Git")
-    lines.append(f"  {gitinfo.summary_line(view['git'])}")
-    for line in (view["git"].get("status_short") or "").splitlines()[:8]:
-        lines.append(f"    {line}")
+    lines.append("Story")
+    blocked = view["status"] in BLOCKED_STATUSES
+    if view["summarized"]:
+        lines.extend(_paragraph(view.get("story")))
+    elif view.get("story"):
+        lines.extend(_paragraph(view.get("story")))
+        if blocked:
+            lines.append("  (deterministic fallback — this session is "
+                         "waiting on you)")
+        else:
+            lines.append(
+                "  (deterministic fallback — run `pase summarize --session "
+                f"{view['key']}` for a summary)"
+            )
+    elif blocked:
+        lines.append("  (unsummarized — this session is waiting on you)")
+    else:
+        lines.append("  (unsummarized — run `pase summarize --session "
+                     f"{view['key']}`)")
+    lines.append("")
+    lines.append("Close")
+    if view["summarized"]:
+        lines.extend(_paragraph(view.get("close_text") or "unknown"))
+    else:
+        lines.append("  unknown")
+    lines.append("")
+    lines.append("Next")
+    lines.extend(_paragraph(view.get("next_action") or "-"))
+    if not view["summarized"]:
+        if view["status"] in BLOCKED_STATUSES:
+            lines.append("  hint: answer the pending question in the session")
+        else:
+            lines.append("  hint: `pase summarize --session "
+                         f"{view['key']}`")
 
     lines.append("")
     lines.append("Session")
@@ -617,138 +705,90 @@ def render_session_show(
     return "\n".join(lines)
 
 
-def _snapshot_lines(snapshot) -> list[str]:
-    lines = [f"  why: {_truncate(_clean(snapshot['why_goal'], 300), 160) or '-'}"]
-    for label, key in (
-        ("done", "done"),
-        ("decisions", "decisions"),
-        ("remaining", "remaining"),
-        ("next", "next_action"),
-    ):
-        value = _truncate(_clean(snapshot[key], 400), 160) or "-"
-        lines.append(f"  {label}: {value}")
-    if snapshot["classification"]:
-        lines.append(f"  class: {snapshot['classification']}")
-    return lines
-
-
 # --------------------------------------------------------------------------
-# analysis selection / brief cache
+# summary queue / worker
 # --------------------------------------------------------------------------
 
-def select_sessions(conn, session_ref: str | None = None,
-                    include_all: bool = False) -> tuple[list, list[str]]:
-    """Return ``(sessions, skipped_keys)`` for ``pase analyze``.
+SUMMARY_ORDER = (
+    "ORDER BY COALESCE(s.last_activity, s.last_seen, 0) ASC, s.key ASC"
+)
 
-    Default: live (not detached) sessions whose status asks for attention.
-    ``include_all`` adds ``working``. ``session_ref`` selects exactly one
-    tracked session, live or detached. Rows without a ``session_id`` are
-    returned as skipped so the caller can warn about them.
+
+def summary_batch(cfg) -> int:
+    """The per-open summary cap (``[live] summary_batch``, default 5)."""
+    try:
+        value = int(getattr(cfg, "live_summary_batch", 5) or 5)
+    except (TypeError, ValueError):
+        value = 5
+    return max(1, value)
+
+
+def pending_summaries(conn, cfg, limit: int | None = None) -> list:
+    """Live sessions with no summary, least recently active first.
+
+    ``question`` and ``approval`` sessions are interactive prompts: they are
+    never queued automatically. A completed summary is never re-run, even when
+    it is stale; ``r`` / ``--session`` refresh one explicitly.
+
+    ``limit=None`` applies ``[live] summary_batch``; ``limit<=0`` disables the
+    cap (``pase summarize --all``).
     """
-    if session_ref:
-        row = db.resolve_session(conn, session_ref)
-        if row is None:
-            raise SessionNotFound(session_ref)
-        candidates = [row]
-    elif include_all:
-        candidates = conn.execute(
-            "SELECT * FROM sessions WHERE detached=0 "
-            "ORDER BY COALESCE(last_activity, last_seen, 0) DESC, key ASC"
-        ).fetchall()
-    else:
-        placeholders = ",".join("?" for _ in ATTENTION_STATUSES)
-        candidates = conn.execute(
-            "SELECT * FROM sessions WHERE detached=0 "
-            f"AND status IN ({placeholders}) "
-            "ORDER BY COALESCE(last_activity, last_seen, 0) DESC, key ASC",
-            ATTENTION_STATUSES,
-        ).fetchall()
-
-    selected: list = []
-    skipped: list[str] = []
-    for row in candidates:
-        if not (row["session_id"] or "").strip():
-            skipped.append(row["key"])
-            continue
-        selected.append(row)
-    return selected, skipped
-
-
-PENDING_ORDER = "ORDER BY COALESCE(s.last_activity, s.last_seen, 0) DESC, s.key ASC"
-
-
-def pending_sessions(conn, cfg) -> list:
-    """Live sessions that need a brief right now.
-
-    A session is pending when it is live (``detached=0``) and either:
-
-    * it has no ``session_briefs`` row (a ``working`` session is included only
-      when ``[live] auto_analyze_working`` is true; it is analyzed once), or
-    * its brief is stale (the latest stored event is newer than the brief's
-      ``upto_event_id``) and the session is **not** working. A working session
-      is never re-analyzed while it keeps producing events; it is picked up when
-      it stops.
-
-    Sessions without a ``session_id`` cannot be read and are skipped. Detached
-    sessions are not "live" and never enter the automatic set.
-    """
-    include_working = getattr(cfg, "live_auto_analyze_working", True)
     rows = conn.execute(
-        "SELECT s.*, b.session_key AS brief_key, "
-        "b.upto_event_id AS brief_upto, "
+        "SELECT s.*, m.session_key AS summary_key, "
         "COALESCE((SELECT MAX(e.id) FROM events e "
         "          WHERE e.session_key=s.key), 0) AS max_event "
-        "FROM sessions s LEFT JOIN session_briefs b ON b.session_key=s.key "
+        "FROM sessions s LEFT JOIN session_summaries m "
+        "  ON m.session_key=s.key "
         "WHERE s.detached=0 AND TRIM(COALESCE(s.session_id, ''))<>'' "
-        + PENDING_ORDER
+        "AND COALESCE(s.status, '') NOT IN ('question', 'approval') "
+        "AND m.session_key IS NULL "
+        + SUMMARY_ORDER
     ).fetchall()
+    if limit is None:
+        limit = summary_batch(cfg)
+    if limit is not None and int(limit) > 0:
+        rows = rows[: int(limit)]
+    return list(rows)
 
-    pending: list = []
-    for row in rows:
-        working = (row["status"] or "") == "working"
-        if row["brief_key"] is None:
-            if working and not include_working:
-                continue
-            pending.append(row)
-            continue
-        if int(row["max_event"] or 0) <= int(row["brief_upto"] or 0):
-            continue
-        if working:
-            continue
-        pending.append(row)
-    return pending
+
+# Older callers/test helpers used the brief-flavoured name.
+pending_sessions = pending_summaries
 
 
 class BriefLock(sync.SyncLock):
-    """The shared ``<state.db>.brief.lock`` for every automatic analyzer."""
+    """The shared ``<state.db>.brief.lock`` for every automatic summarizer."""
 
     def __init__(self, cfg):
         db_path = Path(cfg.db_path).expanduser()
         super().__init__(
             db_path.with_name(db_path.name + ".brief.lock"),
-            label="analysis",
+            label="summaries",
         )
 
 
-def analyze_pending(
+SummaryLock = BriefLock
+
+
+def summarize_pending(
     conn,
     cfg,
-    analyzer=None,
+    summarizer=None,
     stop_event: threading.Event | None = None,
     progress=None,
     log=None,
+    limit: int | None = None,
 ) -> dict:
-    """Analyze the pending live sessions once, sequentially, under the lock.
+    """Summarize the pending live sessions once, sequentially, under the lock.
 
-    ``analyzer`` defaults to :func:`analysis.analyze_session`; tests inject a
-    fake so no model is called. Each successful snapshot is written to
-    ``session_briefs`` — this path never creates a work item or a snapshot row.
+    ``summarizer`` defaults to :func:`summaries.summarize_session`; tests inject
+    a fake so no model is called. Every successful summary is written to
+    ``session_summaries``. This path never creates a work item, a snapshot or a
+    queue row.
 
-    Returns a small report with ``total``, ``done``, ``failed``, ``written``,
-    ``results`` and, when the backend goes away mid-run, ``error`` +
-    ``backend_unavailable`` (processing stops instead of retrying).
+    ``limit=None`` uses ``[live] summary_batch``; ``limit<=0`` means every
+    pending session (an explicit ``--all``).
     """
-    analyzer = analyzer or analysis.analyze_session
+    summarizer = summarizer or summaries.summarize_session
     log = log or (lambda *_: None)
     report = {
         "total": 0,
@@ -761,7 +801,7 @@ def analyze_pending(
         "stopped": False,
     }
     with BriefLock(cfg):
-        sessions = pending_sessions(conn, cfg)
+        sessions = pending_summaries(conn, cfg, limit=limit)
         report["total"] = len(sessions)
         if not sessions:
             return report
@@ -777,68 +817,75 @@ def analyze_pending(
                 report["stopped"] = True
                 break
             key = session["key"]
+            # Announce the current row before the (possibly slow) call so the
+            # header can show ``summarizing 3/5 · project · title``.
+            if progress is not None:
+                progress(report["done"], report["total"], key, False, session)
             try:
-                snapshot = analyzer(conn, cfg, session)
+                summary = summarizer(conn, cfg, session)
             except analysis.LLMUnavailable as exc:
-                # The backend went away: leave the remaining briefs untouched
-                # and stop. A later run (or the next TUI session) retries once.
+                # The backend went away: leave the remaining sessions
+                # unsummarized and stop instead of retrying in a tight loop.
                 report["error"] = f"{key}: {exc}"
                 report["backend_unavailable"] = True
-                log(f"analysis stopped ({key}): {exc}")
+                log(f"summaries stopped ({key}): {exc}")
                 break
             except analysis.LLMInvalid as exc:
-                # One session's model reply was unusable; the endpoint is still
-                # there, so keep going with the rest of the batch.
+                # One unusable reply must not stop the rest of the batch.
                 report["failed"] += 1
                 report["results"].append(
-                    {"key": key, "session": session, "snapshot": None,
+                    {"key": key, "session": session, "summary": None,
                      "error": str(exc)}
                 )
-                log(f"analysis failed ({key}): {exc}")
+                log(f"summary failed ({key}): {exc}")
                 report["done"] += 1
                 if progress is not None:
-                    progress(report["done"], report["total"], key, False)
+                    progress(report["done"], report["total"], key, False,
+                             session)
                 continue
             except Exception as exc:  # one broken session never stops the rest
                 report["failed"] += 1
                 report["error"] = report["error"] or f"{key}: {exc}"
                 report["results"].append(
-                    {"key": key, "session": session, "snapshot": None,
+                    {"key": key, "session": session, "summary": None,
                      "error": f"unexpected: {exc}"}
                 )
-                log(f"analysis failed ({key}): {exc}")
+                log(f"summary failed ({key}): {exc}")
                 report["done"] += 1
                 if progress is not None:
-                    progress(report["done"], report["total"], key, False)
+                    progress(report["done"], report["total"], key, False,
+                             session)
                 continue
 
-            cache_brief(conn, session, snapshot)
+            cache_summary(conn, session, summary)
             report["written"].append(key)
             report["results"].append(
-                {"key": key, "session": session, "snapshot": snapshot,
+                {"key": key, "session": session, "summary": summary,
                  "error": None}
             )
             report["done"] += 1
             if progress is not None:
-                progress(report["done"], report["total"], key, True)
+                progress(report["done"], report["total"], key, True, session)
     return report
 
 
-class BriefWorker:
-    """Daemon thread that fills briefs while the TUI keeps drawing.
+class SummaryWorker:
+    """Daemon thread that fills conversation summaries while the TUI draws.
 
     It owns its SQLite connection (SQLite connections are not shared between
-    threads) and takes the same ``BriefLock`` as ``pase analyze --pending``.
-    The main loop polls :meth:`snapshot`; a new item in ``written`` tells it to
-    refresh the live view. :meth:`stop` asks it to finish the current call and
-    exit; it is a daemon, so quitting never waits on a slow backend.
+    threads) and takes the same ``BriefLock`` as ``pase summarize``. The main
+    loop polls :meth:`snapshot`; a new item in ``written`` tells it to refresh
+    the live rows. :meth:`stop` asks it to finish the current call and exit; it
+    is a daemon, so quitting never waits on a slow backend.
     """
 
-    def __init__(self, cfg, analyzer=None, progress=None, log=None):
+    def __init__(self, cfg, summarizer=None, progress=None, log=None,
+                 limit: int | None = None):
         self.cfg = cfg
-        self.analyzer = analyzer
+        self.summarizer = summarizer
         self.progress_cb = progress
         self.log = log
+        self.limit = limit
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self.thread: threading.Thread | None = None
@@ -846,14 +893,16 @@ class BriefWorker:
         self.total = 0
         self.done = 0
         self.current = ""
+        self.current_project = ""
+        self.current_title = ""
         self.error = ""
         self.written: list[str] = []
 
     # -- lifecycle -----------------------------------------------------
-    def start(self) -> "BriefWorker":
+    def start(self) -> "SummaryWorker":
         if self.thread is None:
             self.thread = threading.Thread(
-                target=self._run, name="pase-brief", daemon=True
+                target=self._run, name="pase-summary", daemon=True
             )
             self.thread.start()
         return self
@@ -876,6 +925,8 @@ class BriefWorker:
                 "total": self.total,
                 "done": self.done,
                 "current": self.current,
+                "current_project": self.current_project,
+                "current_title": self.current_title,
                 "error": self.error,
                 "written": len(self.written),
             }
@@ -883,12 +934,18 @@ class BriefWorker:
     def short_status(self) -> str:
         snap = self.snapshot()
         if snap["state"] == "running":
-            suffix = f" · {snap['current']}" if snap["current"] else ""
-            return f"analyzing {snap['done']}/{snap['total']}{suffix}"
+            bits = [f"summarizing {snap['done']}/{snap['total']}"]
+            if snap["current_project"]:
+                bits.append(snap["current_project"])
+            if snap["current_title"]:
+                bits.append(snap["current_title"])
+            elif snap["current"]:
+                bits.append(snap["current"])
+            return " · ".join(bits)
         if snap["state"] == "locked":
-            return "analysis skipped (another analyzer is running)"
+            return "summaries skipped (another summarizer is running)"
         if snap["state"] == "error":
-            return f"analysis stopped: {snap['error']}"
+            return f"summaries stopped: {snap['error']}"
         return ""
 
     def _set(self, **changes) -> None:
@@ -897,16 +954,25 @@ class BriefWorker:
                 setattr(self, key, value)
 
     def _progress(self, done: int, total: int, key: str,
-                  written: bool = False) -> None:
+                  written: bool = False, session=None) -> None:
+        project = ""
+        title = ""
+        if session is not None:
+            project = _project(
+                _row_value(session, "cwd"), _row_value(session, "project")
+            )
+            title = _row_value(session, "name")
         with self._lock:
             self.done = done
             self.total = total
             self.current = key
+            self.current_project = project
+            self.current_title = title
             if written:
                 self.written.append(key)
         if self.progress_cb is not None:
             try:
-                self.progress_cb(done, total, key, written)
+                self.progress_cb(done, total, key, written, session)
             except Exception:
                 pass
 
@@ -921,13 +987,14 @@ class BriefWorker:
                 self._set(state="error", error=f"cannot open state DB: {exc}")
                 return
             try:
-                report = analyze_pending(
+                report = summarize_pending(
                     conn,
                     self.cfg,
-                    analyzer=self.analyzer,
+                    summarizer=self.summarizer,
                     stop_event=self._stop,
                     progress=self._progress,
                     log=self.log,
+                    limit=self.limit,
                 )
             except sync.LockHeld:
                 self._set(state="locked")
@@ -939,9 +1006,12 @@ class BriefWorker:
                 total=int(report.get("total") or 0),
                 done=int(report.get("done") or 0),
                 current="",
+                current_project="",
+                current_title="",
             )
             if report.get("backend_unavailable"):
-                self._set(state="error", error=report.get("error") or "backend unavailable")
+                self._set(state="error",
+                          error=report.get("error") or "backend unavailable")
             else:
                 self._set(state="done")
         finally:
@@ -952,74 +1022,90 @@ class BriefWorker:
                     pass
 
 
-def cache_brief(conn, session, snapshot, now_ts: int | None = None) -> str:
-    """Cache the LLM brief for one session.
-
-    This is the only persistence ``pase analyze`` performs. It never creates a
-    work item and never overwrites a checkpoint snapshot: the live view simply
-    prefers a user checkpoint's next action over the cached brief.
-    """
-    snapshot.source = SOURCE_LLM
-    db.save_brief(conn, session["key"], snapshot, now_ts)
+def cache_summary(conn, session, summary, now_ts: int | None = None) -> str:
+    """Cache one conversation summary. The only persistence on this path."""
+    summary.source = SOURCE_LLM
+    db.save_summary(conn, session["key"], summary, now_ts)
     return session["key"]
 
 
-def report_payload(
+def summary_payload(
     session,
-    snapshot=None,
-    saved_item: str | None = None,
-    error: str | None = None,
+    summary=None,
+    *,
     cached: bool = False,
+    error: str | None = None,
 ) -> dict:
-    """The stable plain/JSON shape for one analyzed session."""
+    """The stable plain/JSON shape for one summarized session."""
+    key = _row_value(session, "key") if session is not None else ""
+    status = (_row_value(session, "status") if session is not None else "") \
+        or "unknown"
+    project = ""
+    if session is not None:
+        project = _project(
+            _row_value(session, "cwd"), _row_value(session, "project")
+        )
     payload = {
-        "key": session["key"],
-        "project": _project(session["cwd"], session["project"]),
-        "status": session["status"] or "unknown",
-        "why": "",
-        "done": "",
-        "decisions": "",
-        "remaining": "",
+        "key": key,
+        "project": project,
+        "status": status,
+        "title": "",
+        "what": "",
+        "story": "",
+        "close_verdict": "",
+        "close_reason": "",
         "next_action": "",
-        "classification": "",
-        "unclear": False,
-        "saved_item": saved_item,
         "cached": cached,
     }
     if error is not None:
         payload["error"] = error
         return payload
-    if snapshot is not None:
+    if summary is not None:
         payload.update({
-            "why": snapshot.why_goal,
-            "done": snapshot.done,
-            "decisions": snapshot.decisions,
-            "remaining": snapshot.remaining,
-            "next_action": snapshot.next_action,
-            "classification": snapshot.classification,
-            "unclear": bool(snapshot.unclear),
+            "title": summary.title,
+            "what": summary.what,
+            "story": summary.story,
+            "close_verdict": summary.close_verdict,
+            "close_reason": summary.close_reason,
+            "next_action": summary.next_action,
         })
     return payload
 
 
 def render_result(payload: dict) -> str:
-    lines = [
-        f"{payload['key']}  {payload['project'] or '-'}  {payload['status']}"
-    ]
+    """Plain-text summary report for ``pase summarize`` / ``pase analyze``."""
+    label = CLOSE_LABELS.get(payload.get("close_verdict") or "", "")
+    head = (
+        f"{payload['key']}  {payload['project'] or '-'}  "
+        f"{payload['status']}"
+    )
+    if label:
+        head += "  " + label
+    lines = [head]
     if payload.get("error"):
         lines.append(f"  error: {payload['error']}")
         return "\n".join(lines)
     lines.extend([
-        f"  why: {payload['why'] or '-'}",
-        f"  done: {payload['done'] or '-'}",
-        f"  decisions: {payload['decisions'] or '-'}",
-        f"  remaining: {payload['remaining'] or '-'}",
+        f"  title: {payload['title'] or '-'}",
+        f"  what: {payload['what'] or '-'}",
+        f"  story: {payload['story'] or '-'}",
+        f"  close: {_summary_close_line(payload)}",
         f"  next: {payload['next_action'] or '-'}",
-        "  class: " + (payload["classification"] or "-")
-        + ("  [unclear]" if payload["unclear"] else ""),
     ])
     if payload.get("cached"):
-        lines.append("  cached: session brief")
-    if payload.get("saved_item"):
-        lines.append(f"  saved: {payload['saved_item']}")
+        lines.append("  cached: session summary")
     return "\n".join(lines)
+
+
+def _summary_close_line(payload: dict) -> str:
+    verdict = payload.get("close_verdict") or ""
+    reason = payload.get("close_reason") or ""
+    if verdict == CLOSE_SAFE:
+        prefix = "safe to close"
+    elif verdict == "needs_user":
+        prefix = "needs you"
+    elif verdict == CLOSE_KEEP:
+        prefix = "keep open"
+    else:
+        prefix = "unknown"
+    return prefix + (f" — {reason}" if reason else "")
