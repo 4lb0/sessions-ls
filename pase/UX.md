@@ -13,9 +13,11 @@
 
 ## Keys / navigation (live tab)
 
-- `Enter`: jump to the selected session's tmux pane, exactly like `sessions-ls`
-  (`switch-client`, `select-window`, `select-pane`; attach if outside tmux).
-  Leave the alternate screen first; never jump while still in the TUI.
+- `Enter`: jump to the selected session's tmux pane, with the same
+  `switch-client`, `select-window`, `select-pane` sequence as `sessions-ls`
+  (attach if outside tmux). Do not quit PASE: inside tmux it keeps running in
+  its own pane and is still there when you come back; outside tmux it steps out
+  of the alternate screen only for the attached client, then restores the TUI.
   If the session has no pane, show a status message instead of exiting.
 - `→` / `l`: open the detail (full expansion) for the selected session.
 - `←` / `h`: go back. In detail/resume: back to the list. In the list: no-op

@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 import urllib.error
 import urllib.request
 
@@ -111,6 +112,52 @@ class LLMUnavailable(RuntimeError):
 
 class LLMInvalid(RuntimeError):
     """The endpoint replied, but not with a usable snapshot."""
+
+
+class TokenUsage:
+    """Thread-safe, process-wide LLM token counter (input + output)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.input = 0
+        self.output = 0
+        self.calls = 0
+        self.estimated = False
+
+    def add(self, input_tokens=0, output_tokens=0,
+            estimated: bool = False) -> None:
+        try:
+            inp = max(0, int(input_tokens or 0))
+            out = max(0, int(output_tokens or 0))
+        except (TypeError, ValueError):
+            return
+        if not inp and not out:
+            return
+        with self._lock:
+            self.input += inp
+            self.output += out
+            self.calls += 1
+            self.estimated = self.estimated or estimated
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {
+                "input": self.input,
+                "output": self.output,
+                "total": self.input + self.output,
+                "calls": self.calls,
+                "estimated": self.estimated,
+            }
+
+    def reset(self) -> None:
+        with self._lock:
+            self.input = 0
+            self.output = 0
+            self.calls = 0
+            self.estimated = False
+
+
+USAGE = TokenUsage()
 
 
 # --------------------------------------------------------------------------
@@ -694,6 +741,7 @@ def _chat_openai(cfg, messages: list[dict], backend: str,
         content = reply["choices"][0]["message"]["content"]
     except (ValueError, KeyError, IndexError, TypeError) as exc:
         raise LLMInvalid(f"unexpected response shape: {exc}") from exc
+    _record_usage(reply.get("usage"))
     if isinstance(content, list):
         content = "".join(
             part.get("text", "") for part in content if isinstance(part, dict)
@@ -701,6 +749,17 @@ def _chat_openai(cfg, messages: list[dict], backend: str,
     if not isinstance(content, str) or not content.strip():
         raise LLMInvalid("empty model reply")
     return content
+
+
+def _record_usage(usage) -> None:
+    """Count tokens reported by an OpenAI-compatible backend."""
+    if not isinstance(usage, dict):
+        return
+    inp = usage.get("prompt_tokens", usage.get("input_tokens"))
+    out = usage.get("completion_tokens", usage.get("output_tokens"))
+    if not inp and not out and usage.get("total_tokens"):
+        out = usage.get("total_tokens")
+    USAGE.add(inp, out)
 
 
 def _chat_opencode(cfg, messages: list[dict], json_mode: bool = True) -> str:
@@ -754,7 +813,39 @@ def _chat_opencode(cfg, messages: list[dict], json_mode: bool = True) -> str:
         raise LLMInvalid(
             "opencode returned no text" + (f" (stderr: {detail})" if detail else "")
         )
+    used_in, used_out = parse_opencode_usage(proc.stdout)
+    if used_in or used_out:
+        USAGE.add(used_in, used_out)
+    else:
+        # Older CLIs do not report usage; keep the footer useful with a rough
+        # estimate (~4 chars per token) instead of hiding the counter.
+        USAGE.add(len(prompt) // 4, len(text) // 4, estimated=True)
     return text
+
+
+def parse_opencode_usage(stdout: str) -> tuple[int, int]:
+    """Sum the token counts of every ``step_finish`` event, if reported."""
+    used_in = used_out = 0
+    for line in (stdout or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "step_finish":
+            continue
+        part = event.get("part")
+        tokens = part.get("tokens") if isinstance(part, dict) else None
+        if not isinstance(tokens, dict):
+            continue
+        try:
+            used_in += max(0, int(tokens.get("input") or 0))
+            used_out += max(0, int(tokens.get("output") or 0))
+        except (TypeError, ValueError):
+            continue
+    return used_in, used_out
 
 
 def parse_opencode_jsonl(stdout: str) -> str:

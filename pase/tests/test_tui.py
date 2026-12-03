@@ -437,9 +437,48 @@ class DrawTest(unittest.TestCase):
         self.assertIn("updated", text)
         self.assertIn("Fix the login bug", text)
         self.assertIn("pase resume", text)
-        self.assertIn("resume", lines[-1])
+        self.assertIn("? shortcuts", lines[-1])
         for line in lines:
             self.assertLessEqual(tui.cell_width(tui.strip_ansi(line)), 99)
+
+    def test_footer_shows_summarized_counts_and_tokens(self):
+        from pase import analysis
+
+        analysis.USAGE.reset()
+        analysis.USAGE.add(900, 350)
+        try:
+            app = self._app()
+            app.tab = "live"
+            app.live.set_views([
+                {"key": "claude:done", "status": "awaiting", "badges": []},
+                {"key": "claude:todo", "status": "working",
+                 "badges": ["[unsummarized]"]},
+                {"key": "claude:blocked", "status": "question", "badges": []},
+            ])
+            footer = self._draw(app)[-1]
+            self.assertIn("[1/2]", footer)  # blocked sessions are not queued
+            self.assertIn("1.2k tok", footer)
+            self.assertIn("? shortcuts", footer)
+        finally:
+            analysis.USAGE.reset()
+
+    def test_footer_shows_the_session_being_analyzed(self):
+        app = self._app()
+        app.tab = "live"
+        app.worker = mock.Mock()
+        app.worker.snapshot.return_value = {
+            "state": "running", "done": 1, "total": 2,
+            "current": "claude:one", "current_project": "pase",
+            "current_title": "Login", "error": "", "written": 0,
+        }
+        footer = self._draw(app)[-1]
+        self.assertIn("analyzing pase · Login", footer)
+
+    def test_narrow_footer_keeps_the_help_key(self):
+        app = self._app(width=42, height=20)
+        footer = self._draw(app)[-1]
+        self.assertIn("?", footer)
+        self.assertLessEqual(tui.cell_width(tui.strip_ansi(footer)), 41)
 
     def test_empty_state_never_falls_back_to_sessions(self):
         app = self._app()
@@ -1017,7 +1056,7 @@ class PtySummarySmokeTest(PaseTest):
                 master, proc, b"\x1b[?1049h", time.time() + 10
             )
             output += self._read_until(
-                master, proc, b"summarizing", time.time() + 10
+                master, proc, b"analyzing", time.time() + 10
             )
             # The five oldest summaries land; human titles replace agent names.
             output += self._read_until(
@@ -1028,7 +1067,8 @@ class PtySummarySmokeTest(PaseTest):
             )
             text = output.decode("utf-8", "replace")
             self.assertIn("\x1b[?1049h", text)
-            self.assertIn("summarizing", text)
+            self.assertIn("analyzing", text)
+            self.assertIn("tok", text)
             self.assertIn("[needs you]", text)
             self.assertIn("Blocked UI", text)
             self.assertIn("Handoff 5", text)
@@ -1238,9 +1278,7 @@ class JumpTest(unittest.TestCase):
         def broken(command):
             raise OSError("tmux missing")
 
-        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
-            self.assertFalse(tui.perform_jump(self.view(), run=broken))
-        self.assertIn("tmux jump failed", err.getvalue())
+        self.assertFalse(tui.perform_jump(self.view(), run=broken))
 
 
 class NavigationTest(unittest.TestCase):
@@ -1253,16 +1291,24 @@ class NavigationTest(unittest.TestCase):
         }
 
     def app(self, pane="%1"):
-        app = tui.PaseTui(None, mock.Mock(color=False), auto_analyze=False)
+        app = tui.PaseTui(None, mock.Mock(color=False), auto_analyze=False,
+                          jump_fn=self.jump)
         app.live.set_views([self.view(pane)])
         return app
 
-    def test_live_enter_defers_the_jump_and_keeps_the_detail_on_right(self):
-        app = self.app()
-        app.handle("enter")
-        self.assertFalse(app.running)
-        self.assertIsNotNone(app.pending_jump)
-        self.assertEqual(app.pending_jump["tmux_pane"], "%1")
+    def jump(self, view):
+        self.jumps.append(view)
+        return True
+
+    def setUp(self):
+        self.jumps = []
+
+    def test_live_enter_jumps_and_keeps_the_tui_open(self):
+        with mock.patch.object(tui, "inside_tmux", return_value=True):
+            app = self.app()
+            app.handle("enter")
+        self.assertTrue(app.running)
+        self.assertEqual([view["tmux_pane"] for view in self.jumps], ["%1"])
 
         app = self.app()
         with mock.patch.object(app.live, "document", return_value="D"):
@@ -1282,20 +1328,21 @@ class NavigationTest(unittest.TestCase):
         app = self.app(pane="")
         app.handle("enter")
         self.assertTrue(app.running)
-        self.assertIsNone(app.pending_jump)
+        self.assertEqual(self.jumps, [])
         self.assertIn("no tmux pane", app.state.message)
 
     def test_detail_enter_jumps_and_esc_goes_back(self):
-        app = self.app()
-        with mock.patch.object(app.live, "document", return_value="D"):
-            app.handle("right")
-            self.assertEqual(app.live.mode, "detail")
-            app.handle("esc")
-            self.assertEqual(app.live.mode, "list")
-            app.handle("right")
-            app.handle("enter")
-        self.assertFalse(app.running)
-        self.assertIsNotNone(app.pending_jump)
+        with mock.patch.object(tui, "inside_tmux", return_value=True):
+            app = self.app()
+            with mock.patch.object(app.live, "document", return_value="D"):
+                app.handle("right")
+                self.assertEqual(app.live.mode, "detail")
+                app.handle("esc")
+                self.assertEqual(app.live.mode, "list")
+                app.handle("right")
+                app.handle("enter")
+        self.assertTrue(app.running)
+        self.assertEqual([view["tmux_pane"] for view in self.jumps], ["%1"])
 
     def test_returns_keeps_enter_as_resume_and_arrows_navigate(self):
         app = tui.PaseTui(None, mock.Mock(color=False), auto_analyze=False)
@@ -1318,31 +1365,78 @@ class NavigationTest(unittest.TestCase):
         self.assertEqual(app.tab, "live")
 
     def test_returns_detail_enter_jumps_to_the_attached_session(self):
-        app = tui.PaseTui(None, mock.Mock(color=False), auto_analyze=False)
+        app = tui.PaseTui(None, mock.Mock(color=False), auto_analyze=False,
+                          jump_fn=self.jump)
         app.tab = "returns"
         app.state.set_views([make_view(
             sessions=[{"key": "claude:nav", "status": "awaiting",
                        "tmux_pane": "%1", "tmux_target": "dev:1.0",
                        "detached": 0}],
         )])
-        with mock.patch.object(app.state, "document", return_value="D"):
+        with mock.patch.object(tui, "inside_tmux", return_value=True), \
+                mock.patch.object(app.state, "document", return_value="D"):
             app.handle("right")
             app.handle("enter")
-        self.assertFalse(app.running)
-        self.assertEqual(app.pending_jump["tmux_pane"], "%1")
+        self.assertTrue(app.running)
+        self.assertEqual(self.jumps[0]["tmux_pane"], "%1")
 
-    def test_run_leaves_the_alt_screen_before_jumping(self):
+    def test_run_keeps_the_alt_screen_inside_tmux(self):
         app = tui.PaseTui(None, mock.Mock(color=False), auto_analyze=False)
         app.live.set_views([self.view()])
         app.terminal = mock.Mock()
         order = []
         app.terminal.leave.side_effect = lambda: order.append("leave")
-        app.jump_fn = lambda view: order.append("jump")
-        with mock.patch.object(app, "refresh_all"), \
+        app.terminal.enter.side_effect = lambda: order.append("enter")
+
+        def jump(view):
+            order.append("jump")
+            return True
+
+        app.jump_fn = jump
+        started = []
+
+        def keys(_fd, _tick):
+            if not started:
+                started.append(True)
+                order.clear()  # ignore the TUI's own enter()/leave()
+                return ["enter"]
+            return ["q"]
+
+        with mock.patch.object(tui, "inside_tmux", return_value=True), \
+                mock.patch.object(app, "refresh_all"), \
                 mock.patch.object(app, "draw"), \
-                mock.patch("pase.tui.read_keys", return_value=["enter"]):
+                mock.patch("pase.tui.read_keys", side_effect=keys):
             self.assertEqual(app.run(), 0)
-        self.assertEqual(order, ["leave", "jump"])
+        self.assertEqual(order[:1], ["jump"])  # then only run()'s final leave
+
+    def test_run_restores_the_screen_around_an_outside_attach(self):
+        app = tui.PaseTui(None, mock.Mock(color=False), auto_analyze=False)
+        app.live.set_views([self.view()])
+        app.terminal = mock.Mock()
+        order = []
+        app.terminal.leave.side_effect = lambda: order.append("leave")
+        app.terminal.enter.side_effect = lambda: order.append("enter")
+
+        def jump(view):
+            order.append("jump")
+            return True
+
+        app.jump_fn = jump
+        started = []
+
+        def keys(_fd, _tick):
+            if not started:
+                started.append(True)
+                order.clear()  # ignore the TUI's own enter()/leave()
+                return ["enter"]
+            return ["q"]
+
+        with mock.patch.object(tui, "inside_tmux", return_value=False), \
+                mock.patch.object(app, "refresh_all"), \
+                mock.patch.object(app, "draw"), \
+                mock.patch("pase.tui.read_keys", side_effect=keys):
+            self.assertEqual(app.run(), 0)
+        self.assertEqual(order[:3], ["leave", "jump", "enter"])  # then final leave
 
 
 

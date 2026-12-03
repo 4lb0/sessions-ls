@@ -3,8 +3,10 @@
 The visual language deliberately mirrors ``sessions-ls``: alternate screen, raw
 mode, hidden cursor, a header with live counts and a clock, a dim rule, one-line
 rows with a hotkey and glyph, a dim rule, a preview pane for the selected item,
-and a footer of hints. Narrow terminals drop the badge/age columns and then the
-preview; rows never wrap and the last column is never written.
+and a footer with the summary progress ([done/total]), the tokens spent and the
+session being summarized (`?` opens the shortcut help). Narrow terminals drop
+the badge/age columns and then the preview; rows never wrap and the last column
+is never written.
 
 The TUI is read-only with respect to work-item state. It can copy the
 continuation prompt and run a deterministic ``sync`` (never the LLM) on explicit
@@ -194,6 +196,21 @@ def truncate_left(text: str, width: int) -> str:
 def pad(text: str, width: int) -> str:
     """Pad ANSI-free *text* with spaces up to *width* cells."""
     return text + " " * max(0, width - cell_width(text))
+
+
+def format_tokens(total: int, estimated: bool = False) -> str:
+    """Compact human token count: ``940 tok``, ``12.3k tok``, ``1.2M tok``."""
+    try:
+        total = max(0, int(total or 0))
+    except (TypeError, ValueError):
+        total = 0
+    if total < 1000:
+        text = f"{total} tok"
+    elif total < 1_000_000:
+        text = f"{total / 1000:.1f}k tok"
+    else:
+        text = f"{total / 1_000_000:.1f}M tok"
+    return ("~" + text) if estimated else text
 
 
 def wrap_text(text: str, width: int) -> list[str]:
@@ -1141,7 +1158,7 @@ class Terminal:
 
 
 # ---------------------------------------------------------------------------
-# tmux jump (same navigation as sessions-ls; deferred until after leave())
+# tmux jump (same navigation as sessions-ls, but the TUI stays open)
 # ---------------------------------------------------------------------------
 
 def tmux_parts(target: str) -> tuple[str, str]:
@@ -1170,6 +1187,12 @@ def view_pane(view: dict) -> str:
     return str(_value(tmux, "pane", "") or "").strip()
 
 
+def inside_tmux(env: dict | None = None) -> bool:
+    """True when the TUI itself is running inside a tmux client."""
+    environ = os.environ if env is None else env
+    return bool(environ.get("TMUX"))
+
+
 def jump_commands(view: dict, env: dict | None = None) -> list[list[str]]:
     """The tmux command list ``sessions-ls`` uses for this session.
 
@@ -1184,8 +1207,7 @@ def jump_commands(view: dict, env: dict | None = None) -> list[list[str]]:
     if not pane:
         return []
     session, window = tmux_parts(target)
-    environ = os.environ if env is None else env
-    if environ.get("TMUX"):
+    if inside_tmux(env):
         commands = [["tmux", "switch-client", "-t", pane]]
         if session and window:
             commands.append(
@@ -1199,7 +1221,12 @@ def jump_commands(view: dict, env: dict | None = None) -> list[list[str]]:
 
 
 def perform_jump(view: dict, run=None) -> bool:
-    """Run the tmux jump for *view*. Only call after leaving the alt screen."""
+    """Run the tmux jump for *view*, returning whether it succeeded.
+
+    Inside tmux this only switches the client, so it is safe to run while the
+    TUI keeps the alternate screen. Outside tmux it attaches a client and owns
+    the terminal until detach; the caller restores the screen afterwards.
+    """
     commands = jump_commands(view)
     if not commands:
         return False
@@ -1207,8 +1234,7 @@ def perform_jump(view: dict, run=None) -> bool:
     try:
         for command in commands:
             run(command)
-    except (OSError, subprocess.SubprocessError) as exc:
-        print(f"pase: tmux jump failed: {exc}", file=sys.stderr)
+    except (OSError, subprocess.SubprocessError):
         return False
     return True
 
@@ -1217,39 +1243,6 @@ def perform_jump(view: dict, run=None) -> bool:
 # application
 # ---------------------------------------------------------------------------
 
-LIVE_HINTS = (
-    "  ↑↓/jk move   ⏎ jump   → detail   r summarize   Tab returns   c copy   "
-    "/ filter   R refresh   ? help   q quit",
-    "  ↑↓/jk  ⏎ jump  → detail  r  Tab returns  c  /  R  ?  q",
-    "  ↑↓  ⏎ jump  →  r  Tab  /  R  ?  q",
-    "  ↑↓  ⏎  →  r  /  q",
-)
-LIST_HINTS = (
-    "  ↑↓/jk move   ⏎ resume   → detail   c copy   / filter   1-0 pick   "
-    "a all   Tab live   S sync   R refresh   ? help   q quit",
-    "  ↑↓/jk  ⏎ resume  → detail  c  /  1-0  a all  Tab live  S  R  ?  q",
-    "  ↑↓  ⏎ resume  →  c  /  a  Tab live  S  R  ?  q",
-    "  ↑↓  ⏎  →  c  /  q",
-)
-DETAIL_HINTS = (
-    "  ↑↓ scroll   PgUp/PgDn   g/G   ⏎ jump   r resume   c copy   R refresh   "
-    "←/esc back   q quit",
-    "  ↑↓ scroll  PgUp/PgDn  g/G  ⏎ jump  r resume  c  R  ←/esc  q",
-    "  ↑↓  PgUp/PgDn  g/G  ⏎  r  c  ←  q",
-    "  ↑↓  g/G  c  ←  q",
-)
-LIVE_DETAIL_HINTS = (
-    "  ↑↓ scroll   PgUp/PgDn   g/G   ⏎ jump   r summarize   c copy   R refresh   "
-    "←/esc back   q quit",
-    "  ↑↓ scroll  PgUp/PgDn  g/G  ⏎ jump  r  c  R  ←/esc  q",
-    "  ↑↓  PgUp/PgDn  g/G  ⏎  r  c  ←  q",
-    "  ↑↓  g/G  r  c  ←  q",
-)
-RESUME_HINTS = (
-    "  ↑↓ scroll   PgUp/PgDn   g/G   ⏎ jump   c copy   r detail   ←/esc back   q quit",
-    "  ↑↓  PgUp/PgDn  g/G  ⏎ jump  c  r  ←/esc  q",
-    "  ↑↓  g/G  c  ←  q",
-)
 HELP_HINTS = ("  esc/⏎ close   q quit",)
 
 HELP_LINES = (
@@ -1260,7 +1253,7 @@ HELP_LINES = (
     "  g / G          first / last item",
     "  1-9, 0         jump to the first ten visible rows",
     "  /              filter (terms are ANDed, accents ignored)",
-    "  Enter          live/detail: jump to the tmux pane (like sl)",
+    "  Enter          live/detail: jump to the tmux pane (PASE stays open)",
     "                 returns list: resume briefing",
     "  → / l          live/returns list: open the full detail",
     "  ← / h          detail/resume: back to the list",
@@ -1278,6 +1271,7 @@ HELP_LINES = (
     "Returns glyphs: ● next action   ! blocked   ○ stale   ? legacy   ✓ done",
     "Live sessions without a summary are summarized in the background at start.",
     "Summaries use the conversation only (no tools, commands, files or git).",
+    "Footer: sessions summarized [done/total] and LLM tokens used.",
     "Read-only: done / dismiss / snooze stay in the plain CLI.",
 )
 
@@ -1303,7 +1297,6 @@ class PaseTui:
         self.jump_fn = jump_fn or perform_jump
         self.auto_analyze = auto_analyze
         self.worker: live.SummaryWorker | None = None
-        self.pending_jump: dict | None = None
         self._worker_snapshot: dict | None = None
         self._worker_written = 0
         self._handlers: dict[int, object] = {}
@@ -1429,9 +1422,31 @@ class PaseTui:
         if view is None or not view_pane(view):
             self._set_message(f"no tmux pane for {key} (detached?)")
             return False
-        self.pending_jump = dict(view)
-        self.running = False
+        self._jump(dict(view))
         return True
+
+    def _jump(self, view: dict) -> None:
+        """Go to *view*'s pane without quitting PASE.
+
+        Inside tmux ``switch-client`` leaves this terminal untouched, so the
+        TUI simply keeps running in its own pane and is still there when the
+        user switches back. Outside tmux ``attach-session`` takes over the
+        terminal until detach: step out of the alternate screen for it and
+        restore the TUI afterwards.
+        """
+        inside = inside_tmux()
+        if not inside:
+            self.terminal.leave()
+        try:
+            ok = self.jump_fn(view)
+        finally:
+            if not inside:
+                try:
+                    self.terminal.enter()
+                except TTYError:
+                    self.running = False
+        if not ok:
+            self._set_message("tmux jump failed")
 
     # -- lifecycle -----------------------------------------------------
     def run(self) -> int:
@@ -1471,10 +1486,6 @@ class PaseTui:
             self._restore_signals()
             self._stop_worker()
             self.terminal.leave()
-        target = self.pending_jump
-        self.pending_jump = None
-        if target is not None:
-            self.jump_fn(target)
         return 0
 
     def _install_signals(self) -> None:
@@ -1854,9 +1865,6 @@ class PaseTui:
                 bits.append("all")
             if state.query:
                 bits.append(f"/{state.query}")
-        note = self.analysis_note()
-        if note:
-            bits.append(note)
         summary = "  ·  ".join(bits)
         clock = f"updated {time.strftime('%H:%M:%S')}"
         title = self._paint("pase", BOLD)
@@ -1884,19 +1892,75 @@ class PaseTui:
             if cell_width(label) + cell_width(hint) <= budget:
                 return label + hint
             return truncate(label, budget)
-        if state.mode == "detail":
-            hints = LIVE_DETAIL_HINTS if self.tab == "live" else DETAIL_HINTS
-        elif state.mode == "resume":
-            hints = RESUME_HINTS
-        elif state.mode == "help":
-            hints = HELP_HINTS
-        elif self.tab == "live":
-            hints = LIVE_HINTS
-        else:
-            hints = LIST_HINTS
-        line = next((hint for hint in hints
-                     if cell_width(hint) <= budget), hints[-1])
-        return truncate(line, budget)
+        if state.mode == "help":
+            line = next((hint for hint in HELP_HINTS
+                         if cell_width(hint) <= budget), HELP_HINTS[-1])
+            return truncate(line, budget)
+        notes = self._footer_notes()
+        for suffix in ("? shortcuts", "? keys", "?"):
+            room = budget - cell_width(suffix) - 2
+            if room < 1:
+                continue
+            note = next((item for item in notes if cell_width(item) <= room), "")
+            if note:
+                gap = max(1, budget - cell_width(note) - cell_width(suffix) - 1)
+                return note + " " * gap + self._paint(suffix, DIM)
+        if notes:
+            return truncate(notes[-1], budget)
+        return self._paint("  ?", DIM)
+
+    def _summary_snapshot(self) -> dict | None:
+        if self.worker is None:
+            return None
+        try:
+            return self.worker.snapshot()
+        except Exception:
+            return None
+
+    def summary_counts(self) -> tuple[int, int]:
+        """(summarized, eligible) live sessions, excluding blocked prompts."""
+        total = done = 0
+        for view in self.live.all_views:
+            if str(_value(view, "status", "")) in ("question", "approval"):
+                continue
+            total += 1
+            if "[unsummarized]" not in view_badges(view):
+                done += 1
+        return done, total
+
+    def _footer_notes(self) -> list[str]:
+        """Footer variants, richest first: counts, tokens, current analysis."""
+        usage = analysis.USAGE.snapshot()
+        token = format_tokens(usage["total"], usage.get("estimated", False))
+        detail = token
+        if usage.get("calls"):
+            detail = (
+                f"{token} ({format_tokens(usage['input'])} in · "
+                f"{format_tokens(usage['output'])} out)"
+            )
+        bits = []
+        if self.tab == "live":
+            done, total = self.summary_counts()
+            if total:
+                bits.append(f"[{done}/{total}]")
+        core = " · ".join(bits + [token])
+        rich = " · ".join(bits + [detail])
+
+        snap = self._summary_snapshot() or {}
+        current = " · ".join(
+            str(snap.get(key) or "").strip()
+            for key in ("current_project", "current_title")
+            if str(snap.get(key) or "").strip()
+        )
+        running = snap.get("state") == "running"
+        notes = []
+        if running and current:
+            notes.append(f"  {rich} · analyzing {current}")
+        notes.append(f"  {core}")
+        if running and current:
+            notes.append(f"  analyzing {current} · {token}")
+        notes.append(f"  {token}")
+        return notes
 
     def _body(self, budget: int, body_h: int) -> list[str]:
         state = self.active_state()

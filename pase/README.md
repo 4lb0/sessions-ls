@@ -203,18 +203,19 @@ muscle memory, but the documented spelling is `pase returns --all`.
 
 `pase tui` is a full-screen browser in the `sessions-ls` visual language:
 alternate screen, raw mode, hidden cursor, a header with counts and a clock, a
-dim rule, one-line rows, a preview pane for the selected row, and a footer of
-hints. It requires a terminal on stdin and stdout; otherwise it prints a clear
-message and exits 2. It runs a fast deterministic sync once on entry so a
-session just discovered by `sessions-ls` has its rows and events for the detail
-view; press `S` for another pass.
+dim rule, one-line rows, a preview pane for the selected row, and a footer with
+the summary progress, the tokens spent and the `?` shortcut. It requires a
+terminal on stdin and stdout; otherwise it prints a clear message and exits 2.
+It runs a fast deterministic sync once on entry so a session just discovered by
+`sessions-ls` has its rows and events for the detail view; press `S` for another
+pass.
 
 It opens on the **live** tab (the same sessions as `sl`), with a preview pane.
 `Tab` or `v` switches to **returns** (the checkpoint list); the same key comes
 back. The layout is:
 
 ```
-pase   live · 2 sessions · 1 working · 1 awaiting · summarizing 1/5 · izar · login   updated 12:03:04
+pase   live · 2 sessions · 1 working · 1 awaiting                                  updated 12:03:04
 ────────────────────────────────────────────────────────────────────
  1 ❯ ○ awaiting  claude   2m  izar     Landing page deploy       [keep]
  2   ⠋ working   opencode 3m  release  Write the release notes   [unsummarized]
@@ -230,7 +231,7 @@ pase   live · 2 sessions · 1 working · 1 awaiting · summarizing 1/5 · izar 
   transcript /home/me/.claude/projects/…/abc.jsonl
   tmux      dev:2.0
 ────────────────────────────────────────────────────────────────────
-  ↑↓/jk move   ⏎ jump   → detail   r summarize   Tab returns   / filter …
+  [1/2] · 12.3k tok · analyzing izar · login                              ? shortcuts
 ```
 
 Live glyphs follow `sl`: `⠋` working, `○` awaiting, `?` question, `!`
@@ -251,24 +252,28 @@ checkpoint (normal for a summary). Close badges keep their own colours
 **Automatic summaries.** On start (after the first frame) the TUI launches a
 daemon worker that summarizes the five least recently active live sessions with
 no summary, using its own DB connection and the shared
-`<state.db>.brief.lock`. Drawing and key handling are never blocked; the header
-shows `summarizing 3/5 · <project> · <title>` and each row refreshes in place as
-its summary lands. `question`/`approval` sessions are never queued: they stay
-pinned first with `[needs you]`. Completed summaries are not re-run; a newer
-event only adds `[stale]`, and `r` re-summarizes the selected session. Reopening
-continues with the next batch. `[live] auto_analyze` (default true) and
-`[live] summary_batch` (default 5) control this; `pase summarize --pending`
-runs the same batch in the foreground. Automatic summaries never create a work
-item.
+`<state.db>.brief.lock`. Drawing and key handling are never blocked; the footer
+shows the overall `[summarized/eligible]` count, the LLM tokens spent (in and out,
+`~` when estimated for a CLI backend that does not report usage) and
+`analyzing <project> · <title>` for the session in flight, while each row
+refreshes in place as its summary lands. `question`/`approval` sessions are
+never queued: they stay pinned first with `[needs you]`. Completed summaries are
+not re-run; a newer event only adds `[stale]`, and `r` re-summarizes the
+selected session. Reopening continues with the next batch. `[live]
+auto_analyze` (default true) and `[live] summary_batch` (default 5) control this;
+`pase summarize --pending` runs the same batch in the foreground. Automatic
+summaries never create a work item.
 
 The TUI is read-only with respect to work-item state: `done`, `dismiss` and
 `snooze` stay in the plain CLI. It can copy (the expansion on live, the
 continuation prompt on returns), run a deterministic `sync` (never the LLM),
 re-summarize the selected session (`r`), and jump to the tmux pane (`Enter`). The
-jump is deferred until after the alternate screen is restored, exactly like
-`sessions-ls`: `switch-client` + `select-window` + `select-pane` inside tmux,
-`attach-session` outside. A session with no pane leaves the TUI open with a
-status message.
+jump uses the same `switch-client` + `select-window` + `select-pane` sequence as
+`sessions-ls` inside tmux, and `attach-session` outside, but it no longer quits:
+inside tmux PASE keeps running in its own pane and is still there when you
+switch back; outside tmux it steps out of the alternate screen for the attached
+client and restores the TUI after detach. A session with no pane leaves the TUI
+open with a status message.
 
 | Key | Action |
 | --- | --- |
@@ -288,6 +293,12 @@ status message.
 | `S` | run `sync` with `analyze=False`, then refresh, showing a status line |
 | `?` | help overlay (`Esc`/`Enter` closes) |
 | `q` / `Esc` | quit (from the list) |
+
+The footer is the progress line rather than a key legend: it shows
+`[summarized/eligible]`, the tokens the summarizer has spent, and the session
+currently being analyzed, right-aligned `? shortcuts` (just `?` on narrow
+terminals) opens the full key list. Session counts exclude `question`/`approval`
+sessions, which are never summarized.
 
 In detail and resume views, `↑`/`↓` scroll one line, `PgUp`/`PgDn` scroll a
 page, `g`/`G` jump to the top/bottom, `c` copies, `Enter` jumps to a pane,

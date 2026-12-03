@@ -574,7 +574,7 @@ class TuiAutoTest(AutoFixture):
             self.assertIn("summarizing 1/2", app.analysis_note())
             self.assertIn("pase", app.analysis_note())
             self.assertIn("Login", app.analysis_note())
-            self.assertIn("summarizing 1/2", app._header(120))
+            self.assertIn("analyzing pase · Login", app._footer(120))
 
             worker.state = "done"
             self.assertTrue(app._poll_worker())

@@ -62,6 +62,24 @@ class HttpBackendTest(PaseTest):
         self.assertEqual(analysis.parse_snapshot(content).why_goal,
                          "Fix the login bug")
 
+    def test_reported_usage_is_counted(self):
+        analysis.USAGE.reset()
+        self.cfg.llm_backend = "ollama"
+        self.cfg.llm_base_url = "http://127.0.0.1:11434/v1"
+        self.cfg.llm_model = "gemma3:1b"
+        with mock.patch("urllib.request.urlopen",
+                        return_value=FakeResponse(
+                            VALID,
+                            usage={"prompt_tokens": 1200,
+                                   "completion_tokens": 300},
+                        )):
+            analysis._chat(self.cfg, [{"role": "user", "content": "hi"}])
+        usage = analysis.USAGE.snapshot()
+        self.assertEqual(usage["input"], 1200)
+        self.assertEqual(usage["output"], 300)
+        self.assertEqual(usage["total"], 1500)
+        self.assertFalse(usage["estimated"])
+
     def test_deepseek_request_uses_its_own_url_model_and_key(self):
         with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "sk-test"},
                              clear=False):
@@ -171,6 +189,29 @@ class OpenCodeBackendTest(PaseTest):
             self.cfg, [{"role": "user", "content": "hi"}]
         )
         self.assertEqual(content, '{"why_goal":"x"}')
+
+    def test_step_finish_tokens_are_counted(self):
+        analysis.USAGE.reset()
+        lines = [
+            json.dumps({"type": "text",
+                        "part": {"type": "text", "text": VALID}}),
+            json.dumps({"type": "step_finish",
+                        "part": {"type": "step-finish",
+                                 "tokens": {"input": 1234, "output": 321}}}),
+        ]
+        self.fake_binary(stdout="\n".join(lines) + "\n")
+        analysis._chat(self.cfg, [{"role": "user", "content": "hi"}])
+        usage = analysis.USAGE.snapshot()
+        self.assertEqual((usage["input"], usage["output"]), (1234, 321))
+        self.assertFalse(usage["estimated"])
+
+    def test_missing_usage_falls_back_to_an_estimate(self):
+        analysis.USAGE.reset()
+        self.fake_binary(stdout=self.jsonl(VALID))
+        analysis._chat(self.cfg, [{"role": "user", "content": "x" * 400}])
+        usage = analysis.USAGE.snapshot()
+        self.assertGreater(usage["total"], 0)
+        self.assertTrue(usage["estimated"])
 
     def test_command_shape_uses_archived_and_no_shell(self):
         args_file = self.tmp / "args.json"

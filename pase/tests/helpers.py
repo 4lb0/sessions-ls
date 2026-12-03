@@ -324,10 +324,11 @@ def update_opencode_part(
 
 
 class FakeResponse:
-    def __init__(self, content: str):
-        self._body = json.dumps(
-            {"choices": [{"message": {"content": content}}]}
-        ).encode("utf-8")
+    def __init__(self, content: str, usage: dict | None = None):
+        payload = {"choices": [{"message": {"content": content}}]}
+        if usage is not None:
+            payload["usage"] = usage
+        self._body = json.dumps(payload).encode("utf-8")
 
     def read(self) -> bytes:
         return self._body
