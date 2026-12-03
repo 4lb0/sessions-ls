@@ -1281,6 +1281,104 @@ class JumpTest(unittest.TestCase):
         self.assertFalse(tui.perform_jump(self.view(), run=broken))
 
 
+class CloseTest(unittest.TestCase):
+    def view(self, pane="%3"):
+        return {"key": "claude:abc", "tmux_pane": pane}
+
+    def test_close_kills_the_pane(self):
+        self.assertEqual(
+            tui.close_commands(self.view(), env={}),
+            [["tmux", "kill-pane", "-t", "%3"]],
+        )
+
+    def test_no_pane_means_no_close(self):
+        self.assertEqual(tui.close_commands(self.view(pane=""), env={}), [])
+
+    def test_never_closes_the_pase_pane(self):
+        self.assertEqual(
+            tui.close_commands(self.view(), env={"TMUX_PANE": "%3"}), []
+        )
+
+    def test_perform_close_runs_the_command_and_reports_failure(self):
+        calls = []
+        with mock.patch.object(tui, "own_pane", return_value=""):
+            self.assertTrue(tui.perform_close(self.view(), run=calls.append))
+            self.assertEqual(calls, [["tmux", "kill-pane", "-t", "%3"]])
+
+            def broken(command):
+                raise OSError("tmux missing")
+
+            self.assertFalse(tui.perform_close(self.view(), run=broken))
+
+
+class CloseFlowTest(unittest.TestCase):
+    def view(self):
+        return {
+            "key": "claude:close", "kind": "claude", "status": "awaiting",
+            "project": "pase", "title": "Close", "name": "Close", "age": "1m",
+            "badges": [], "item": {"id": "claude:close"},
+            "tmux_pane": "%7", "tmux_target": "dev:7.0",
+        }
+
+    def app(self):
+        self.closed = []
+
+        def close(view):
+            self.closed.append(view["key"])
+            return True
+
+        app = tui.PaseTui(None, mock.Mock(color=False), auto_analyze=False,
+                          jump_fn=lambda view: True, close_fn=close)
+        app.live.set_views([self.view()])
+        return app
+
+    def test_d_asks_and_the_second_d_closes_without_quitting(self):
+        app = self.app()
+        app.handle("D")
+        self.assertEqual(self.closed, [])
+        self.assertIn("press D again", app.state.message)
+        self.assertTrue(app.running)
+
+        app.handle("D")
+        self.assertEqual(self.closed, ["claude:close"])
+        self.assertIn("closed claude:close", app.state.message)
+        self.assertTrue(app.running)
+
+    def test_confirmation_expires_after_five_seconds(self):
+        app = self.app()
+        with mock.patch.object(tui.time, "monotonic",
+                               side_effect=[100.0, 106.0]):
+            app.handle("D")
+            app.handle("D")
+        self.assertEqual(self.closed, [])
+        self.assertIn("press D again", app.state.message)
+
+    def test_refuses_to_close_the_pase_pane(self):
+        app = self.app()
+        with mock.patch.object(tui, "own_pane", return_value="%7"):
+            app.handle("D")
+            app.handle("D")
+        self.assertEqual(self.closed, [])
+        self.assertIn("refusing", app.state.message)
+
+    def test_close_is_only_available_on_the_live_tab(self):
+        app = self.app()
+        app.tab = "returns"
+        app.state.set_views([make_view()])
+        app.handle("D")
+        self.assertEqual(self.closed, [])
+        self.assertIn("live tab", app.state.message)
+
+    def test_detail_d_closes_the_selected_session(self):
+        app = self.app()
+        with mock.patch.object(app.live, "document", return_value="D"):
+            app.handle("right")
+            self.assertEqual(app.live.mode, "detail")
+            app.handle("D")
+            app.handle("D")
+        self.assertEqual(self.closed, ["claude:close"])
+
+
 class NavigationTest(unittest.TestCase):
     def view(self, pane="%1"):
         return {

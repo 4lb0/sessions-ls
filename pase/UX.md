@@ -24,6 +24,9 @@
   (or switch to the live tab from returns).
 - `Esc` / `backspace`: same as left in detail/resume.
 - Detail: `Enter` also jumps like `sl`; `←`/`Esc` back; `q` quits.
+- `D` (live list/detail): close the selected session's tmux pane. Confirm with
+  a second `D` within 5 s; never target PASE's own pane. Refresh the live list
+  afterwards. Returns tab: unavailable (status message).
 - Returns tab: keep `Enter` = resume briefing for now; `→` opens detail;
   `←` switches to the live tab. Do not break the checkpoint flow.
 - Update footer/help text accordingly.

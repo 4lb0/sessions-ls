@@ -267,7 +267,9 @@ summaries never create a work item.
 The TUI is read-only with respect to work-item state: `done`, `dismiss` and
 `snooze` stay in the plain CLI. It can copy (the expansion on live, the
 continuation prompt on returns), run a deterministic `sync` (never the LLM),
-re-summarize the selected session (`r`), and jump to the tmux pane (`Enter`). The
+re-summarize the selected session (`r`), jump to the tmux pane (`Enter`), and
+close the selected live session's pane with `D`. Closing asks for a second `D`
+within five seconds and never targets the pane PASE itself is running in. The
 jump uses the same `switch-client` + `select-window` + `select-pane` sequence as
 `sessions-ls` inside tmux, and `attach-session` outside, but it no longer quits:
 inside tmux PASE keeps running in its own pane and is still there when you
@@ -287,6 +289,7 @@ open with a status message.
 | `←` / `h` | detail/resume: back to the list · live list: no-op · returns list: switch to live |
 | `Esc` / `Backspace` | same as `←` in detail/resume (in the list, `Esc` quits) |
 | `r` | live: re-summarize the selected session · returns: full detail |
+| `D` | live: close the selected session's tmux pane (press `D` again within 5 s to confirm; the PASE pane is never targeted) |
 | `c` | copy the live summary, or the continuation prompt on returns (`pbcopy`/`wl-copy`/`xclip`/`xsel`) |
 | `a` | returns tab: toggle `--all` (legacy/analysis items included) |
 | `R` | refresh the live list + summaries (fresh `sessions-ls`), or the return view + git |

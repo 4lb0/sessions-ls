@@ -9,8 +9,9 @@ the badge/age columns and then the preview; rows never wrap and the last column
 is never written.
 
 The TUI is read-only with respect to work-item state. It can copy the
-continuation prompt and run a deterministic ``sync`` (never the LLM) on explicit
-request; ``done``/``dismiss``/``snooze`` stay in the plain CLI.
+continuation prompt, jump to or close a live tmux pane, and run a deterministic
+``sync`` (never the LLM) on explicit request; ``done``/``dismiss``/``snooze``
+stay in the plain CLI.
 """
 
 from __future__ import annotations
@@ -1239,6 +1240,44 @@ def perform_jump(view: dict, run=None) -> bool:
     return True
 
 
+CLOSE_CONFIRM_SECONDS = 5.0
+
+
+def own_pane(env: dict | None = None) -> str:
+    """The tmux pane hosting PASE, so it can refuse to close itself."""
+    environ = os.environ if env is None else env
+    return str(environ.get("TMUX_PANE") or "").strip()
+
+
+def close_commands(view: dict, env: dict | None = None) -> list[list[str]]:
+    """The tmux command that closes the pane behind *view*, if any."""
+    pane = view_pane(view)
+    if not pane or pane == own_pane(env):
+        return []
+    return [["tmux", "kill-pane", "-t", pane]]
+
+
+def perform_close(view: dict, run=None) -> bool:
+    """Kill the tmux pane behind *view*. Returns whether it was attempted."""
+    commands = close_commands(view)
+    if not commands:
+        return False
+    run = run or _run_quiet
+    try:
+        for command in commands:
+            run(command)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return True
+
+
+def _run_quiet(command: list[str]) -> None:
+    subprocess.run(
+        command, check=True,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+
 # ---------------------------------------------------------------------------
 # application
 # ---------------------------------------------------------------------------
@@ -1260,6 +1299,7 @@ HELP_LINES = (
     "                 live list: no-op · returns list: switch to live",
     "  Esc / ⌫        same as ← in detail/resume (Esc quits in the list)",
     "  r              live: re-summarize the selected session · returns: detail",
+    "  D              live: close the selected tmux pane (D again confirms)",
     "  c              copy the continuation prompt (or the live expansion)",
     "  a              returns tab: toggle --all (legacy/analysis items)",
     "  R              refresh the live list + briefs / return view + git",
@@ -1279,7 +1319,8 @@ HELP_LINES = (
 class PaseTui:
     def __init__(self, conn, cfg, state: TuiState | None = None,
                  tick: float = 0.25, analyzer=None, jump_fn=None,
-                 auto_analyze: bool | None = None, summarizer=None) -> None:
+                 auto_analyze: bool | None = None, summarizer=None,
+                 close_fn=None) -> None:
         self.conn = conn
         self.cfg = cfg
         # `state` stays the checkpoint return view for compatibility; the live
@@ -1295,8 +1336,10 @@ class PaseTui:
         self.analyzer = analyzer
         self.summarizer = summarizer or analyzer
         self.jump_fn = jump_fn or perform_jump
+        self.close_fn = close_fn or perform_close
         self.auto_analyze = auto_analyze
         self.worker: live.SummaryWorker | None = None
+        self.pending_close: tuple[str, float] | None = None
         self._worker_snapshot: dict | None = None
         self._worker_written = 0
         self._handlers: dict[int, object] = {}
@@ -1448,6 +1491,41 @@ class PaseTui:
         if not ok:
             self._set_message("tmux jump failed")
 
+    # -- closing a session ---------------------------------------------
+    def close_selected(self) -> bool:
+        """Close the selected live session's tmux pane, with a D/D confirm."""
+        if self.tab != "live":
+            self._set_message("close is available on the live tab")
+            return False
+        view = self.live.selected_view()
+        key = str(_value(view, "key", "") or _view_id(view) or "session")
+        pane = view_pane(view) if view is not None else ""
+        if not pane:
+            self._set_message(f"no tmux pane for {key} (already closed?)")
+            return False
+        if pane == own_pane():
+            self._set_message("refusing to close the PASE pane")
+            return False
+
+        now = time.monotonic()
+        pending = self.pending_close
+        if (pending is not None and pending[0] == key
+                and now - pending[1] <= CLOSE_CONFIRM_SECONDS):
+            self.pending_close = None
+            if not self.close_fn(view):
+                self._set_message(f"could not close {key}")
+                return False
+            failed = False
+            if self.conn is not None:
+                failed = not self.live.refresh(self.conn, self.cfg)
+            self._set_message(
+                f"closed {key}" + (" (refresh failed)" if failed else "")
+            )
+            return True
+        self.pending_close = (key, now)
+        self._set_message(f"close {key}? press D again to confirm")
+        return True
+
     # -- lifecycle -----------------------------------------------------
     def run(self) -> int:
         self.terminal.enter()
@@ -1592,6 +1670,8 @@ class PaseTui:
                 self.summarize_selected()
             else:
                 state.open_detail(self.conn, self.cfg)
+        elif key == "D":
+            self.close_selected()
         elif key == "c":
             state.copy_selected()
         elif key == "a":
@@ -1633,6 +1713,8 @@ class PaseTui:
             state.back_to_list()
         elif key == "enter":
             self.jump_selected()
+        elif key == "D":
+            self.close_selected()
         elif key == "right":
             pass  # already at the deepest view
         elif key in ("up", "k"):
