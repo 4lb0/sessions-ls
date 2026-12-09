@@ -1,0 +1,32 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: dependencies
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+      - name: build
+        run: make
+      - name: smoke
+        run: |
+          python3 -m py_compile sessions-ls.py
+          ./build/sl-fast --version
+          ./build/tlock --check
+
+  macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: build
+        run: make
+      - name: smoke
+        run: |
+          python3 -m py_compile sessions-ls.py
+          ./build/sl-fast --version
+          ./build/tlock --check

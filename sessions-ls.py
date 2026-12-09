@@ -47,6 +47,8 @@ def _fast_dispatch() -> None:
 
     candidates = [os.environ.get("SESSION_LS_FAST", "")]
     candidates.append(os.path.join(
+        os.path.dirname(os.path.realpath(__file__)), "sl-fast"))
+    candidates.append(os.path.join(
         os.path.dirname(os.path.realpath(__file__)), "build", "sl-fast"))
     for directory in os.environ.get("PATH", "").split(os.pathsep):
         candidates.append(os.path.join(directory, "sl-fast"))
@@ -1344,7 +1346,9 @@ def find_fast() -> str | None:
             return None
         return override if os.access(override, os.X_OK) else None
     here = os.path.dirname(os.path.realpath(__file__))
-    for cand in (os.path.join(here, "build", FAST_BIN), shutil.which(FAST_BIN)):
+    for cand in (os.path.join(here, FAST_BIN),
+                 os.path.join(here, "build", FAST_BIN),
+                 shutil.which(FAST_BIN)):
         if cand and os.access(cand, os.X_OK):
             return cand
     return None

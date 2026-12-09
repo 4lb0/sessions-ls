@@ -13,8 +13,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Version of the Python implementation we mirror (argparse --version). */
+/* Version of the Python implementation we mirror (argparse --version).
+ * Overridable so a release can pass -DSL_VERSION='"x.y.z"'. */
+#ifndef SL_VERSION
 #define SL_VERSION "0.8.0"
+#endif
 
 /* Field separator used by `tmux list-panes -F` (Python's SEP). */
 #define SL_SEP '\x1f'

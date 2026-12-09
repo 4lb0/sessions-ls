@@ -8,8 +8,34 @@ with its session name and status, and jump straight to the pane.
 ## Install
 
 Needs `tmux` and Python 3 (standard library only). The interactive picker is
-Python; the non-interactive paths can use a native collector that is several
-times faster (see below).
+Python; the non-interactive paths use a native collector.
+
+### From a release
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/4lb0/sessions-ls/main/install.sh | sh
+```
+
+The installer detects Linux x86_64 / i386 or macOS (universal arm64+x86_64),
+downloads the matching tarball from the latest GitHub release, verifies
+`SHA256SUMS`, installs into `~/.local/share/sessions-ls` and links
+`~/.local/bin/{sessions-ls,sl,sl-fast,tlock,tlock-monitor}`. Use
+`PREFIX=/usr/local` for a system-wide install, or `SESSIONS_LS_BIN=…` to change
+the link directory.
+
+Release assets:
+
+| asset | platform |
+| --- | --- |
+| `sessions-ls-linux-x86_64.tar.gz` | Linux x86_64, static (musl) |
+| `sessions-ls-linux-i386.tar.gz` | Linux x86 32-bit, static (musl) |
+| `sessions-ls-macos-universal.tar.gz` | macOS arm64 + x86_64 |
+
+The macOS binaries are ad-hoc signed by the linker. If a browser downloads the
+tarball, clear the quarantine flag before running:
+`xattr -dr com.apple.quarantine ~/.local/share/sessions-ls`.
+
+### From source
 
 ```bash
 git clone git@github.com:4lb0/sessions-ls.git ~/self/sessions-ls
@@ -21,10 +47,13 @@ make -C ~/self/sessions-ls
 ln -sf ~/self/sessions-ls/build/sl-fast ~/bin/sl-fast
 ```
 
-`sl-fast` only needs the system `sqlite3` library. When it is on `PATH` (or
-next to `sessions-ls` in `build/`), `sessions-ls` automatically execs it for
-the non-interactive modes and keeps Python for the picker. Disable it with
-`SESSION_LS_FAST=python`; force a path with `SESSION_LS_FAST=/path/to/sl-fast`.
+`scripts/build-release.sh linux-x86_64|linux-i386|macos-universal` builds the
+same tarballs locally; the Linux targets use `zig cc` + musl + the SQLite
+amalgamation, so they are static and do not depend on the host glibc.
+
+`sl-fast` only needs the system `sqlite3` library when built locally. It is
+found next to `sessions-ls`, in `build/`, or on `PATH`; disable it with
+`SESSION_LS_FAST=python` and force a path with `SESSION_LS_FAST=/path/to/sl-fast`.
 
 `sessions-ls` is a small POSIX `sh` dispatcher: it sends `count`, `--json`,
 `--plain` and piped output to `build/sl-fast`, and execs `sessions-ls.py` for

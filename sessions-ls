@@ -10,16 +10,17 @@
 
 self=$0
 while [ -h "$self" ]; do
-    dir=$(CDPATH= cd -P "$(dirname "$self")" && pwd) || break
+    dir=$(CDPATH='' cd -P "$(dirname "$self")" && pwd) || break
     link=$(readlink "$self") || break
     case $link in
         /*) self=$link ;;
         *)  self=$dir/$link ;;
     esac
 done
-here=$(CDPATH= cd -P "$(dirname "$self")" && pwd) || exit 1
+here=$(CDPATH='' cd -P "$(dirname "$self")" && pwd) || exit 1
 
-fast=$here/build/sl-fast
+fast=$here/sl-fast
+[ -x "$fast" ] || fast=$here/build/sl-fast
 [ -x "$fast" ] || fast=$(command -v sl-fast 2>/dev/null) || fast=
 
 case ${SESSION_LS_FAST:-} in
