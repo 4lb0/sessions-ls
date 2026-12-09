@@ -26,6 +26,12 @@ next to `sessions-ls` in `build/`), `sessions-ls` automatically execs it for
 the non-interactive modes and keeps Python for the picker. Disable it with
 `SESSION_LS_FAST=python`; force a path with `SESSION_LS_FAST=/path/to/sl-fast`.
 
+`sessions-ls` is a small POSIX `sh` dispatcher: it sends `count`, `--json`,
+`--plain` and piped output to `build/sl-fast`, and execs `sessions-ls.py` for
+the interactive picker, `--watch` and `--help`. That keeps the tmux status bar
+from paying the Python startup on every refresh. `tlock` has a C port too
+(`make build/tlock`).
+
 ## Usage
 
 ```
