@@ -2,7 +2,7 @@
 
 <img width="1392" height="916" alt="image" src="https://github.com/user-attachments/assets/cf8872c6-e989-4a04-afb5-b554e1e6abb5" />
 
-List every terminal coding agent (opencode, claude) running in a tmux pane,
+List every terminal coding agent (opencode, claude, pi) running in a tmux pane,
 with its session name and status, and jump straight to the pane.
 
 ## Install
@@ -73,8 +73,9 @@ agent kind / age columns are dropped before the session name is cut.
 ## How it works
 
 * **Panes**: `tmux list-panes -a` gives pane id, pid, title and cwd.
-* **Processes**: `ps` finds interactive `opencode` / `claude` processes and
-  maps them to a pane through their parent chain (`TMUX_PANE` as a fallback).
+* **Processes**: `ps` finds interactive `opencode` / `claude` / `pi` processes
+  and maps them to a pane through their parent chain (`TMUX_PANE` as a
+  fallback).
 * **opencode sessions**: read-only SQLite on
   `~/.local/share/opencode/opencode.db` (`session_v2`). The pane title is
   `OC | <session title>`, so the title (plus the pane cwd) identifies the
@@ -83,12 +84,19 @@ agent kind / age columns are dropped before the session name is cut.
 * **claude sessions**: transcripts in `~/.claude/projects/<munged-cwd>/*.jsonl`.
   The last `ai-title` entry matches the pane title; the last real transcript
   entry tells whether the turn ended.
+* **pi sessions**: JSONL files in `~/.pi/agent/sessions/--<munged-cwd>--/`.
+  The first line carries the session id and cwd, `session_info` entries carry
+  the name, and the last assistant message's `stopReason` tells whether the
+  turn ended. Pi titles the pane `π - <name> - <dir>` when the session has a
+  name; when it has none and only one pi pane runs in that directory, the
+  newest session there is shown as a (marked) guess, because pi rewrites its
+  argv and `pi -c` leaves no trace on the command line.
 * **matching**: a session is claimed by at most one pane. The id passed to
-  `opencode -s` / `claude --resume` wins, then the pane title. Panes with no
-  title get a session created after their agent process started, so a second
-  agent in the same directory does not inherit the first one's name or status.
-  An opencode session that has no title yet shows its slug (e.g.
-  `playful-wizard`).
+  `opencode -s` / `claude --resume` / `pi --session` wins, then the pane title.
+  Panes with no title get a session created after their agent process started,
+  so a second agent in the same directory does not inherit the first one's
+  name or status. An opencode session that has no title yet shows its slug
+  (e.g. `playful-wizard`).
 * **prompts**: the bottom lines of the pane are checked for permission
   prompts (`approval`) and interactive question dialogs (`question`).
 
@@ -119,4 +127,5 @@ current session or another one.
 --interval SECONDS interactive refresh interval (default 1)
 ```
 
-Environment overrides: `SESSION_LS_OPENCODE_DB`, `SESSION_LS_CLAUDE_DIR`.
+Environment overrides: `SESSION_LS_OPENCODE_DB`, `SESSION_LS_CLAUDE_DIR`,
+`SESSION_LS_PI_DIR`.
