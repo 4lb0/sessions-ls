@@ -7,13 +7,24 @@ with its session name and status, and jump straight to the pane.
 
 ## Install
 
-Needs `tmux` and Python 3 (standard library only, nothing to install).
+Needs `tmux` and Python 3 (standard library only). The interactive picker is
+Python; the non-interactive paths can use a native collector that is several
+times faster (see below).
 
 ```bash
 git clone git@github.com:4lb0/sessions-ls.git ~/self/sessions-ls
 ln -sf ~/self/sessions-ls/sessions-ls ~/bin/sessions-ls
 ln -sf ~/self/sessions-ls/sessions-ls ~/bin/sl
+
+# Optional but recommended: native collector for count/--json/--plain.
+make -C ~/self/sessions-ls
+ln -sf ~/self/sessions-ls/build/sl-fast ~/bin/sl-fast
 ```
+
+`sl-fast` only needs the system `sqlite3` library. When it is on `PATH` (or
+next to `sessions-ls` in `build/`), `sessions-ls` automatically execs it for
+the non-interactive modes and keeps Python for the picker. Disable it with
+`SESSION_LS_FAST=python`; force a path with `SESSION_LS_FAST=/path/to/sl-fast`.
 
 ## Usage
 
@@ -145,3 +156,18 @@ counters for a tmux `#()` segment, with their colors:
 It prints nothing when no agent is running, and never fails: a broken counter
 must not break the status bar. Wire it into `status-right` with
 `#(~/bin/sessions-ls count)`.
+
+## Performance
+
+`collect()` is the expensive part, not Python itself: measured on this machine
+(9 agents, macOS arm64), the Python path takes ~200 ms warm and up to 2–5 s
+under load, because it shells out to `ps`/`tmux` and parses JSONL tails. The
+native `sl-fast` collector brings `count` down to ~100 ms and `--json`/`--plain`
+to a similar figure; the remaining time is almost entirely the `ps` subprocess.
+The picker still uses the Python implementation.
+
+```bash
+SESSION_LS_FAST=python sessions-ls count   # force the Python path
+SESSION_LS_FAST=$(pwd)/build/sl-fast sessions-ls --json
+```
+

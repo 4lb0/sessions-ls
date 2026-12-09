@@ -2,6 +2,13 @@
 
 Targets: **linux-i386**, **linux-x86_64**, **macos-arm64**, **macos-x86_64** (los dos últimos también como *universal2*). Sin frameworks ni runtime.
 
+> **Estado (dic 2026).** La TUI de `sessions-ls` y `pase` quedan en Python.
+> Ya implementados: `build/sl-fast` (C, `--count`/`--json`/`--plain`/`--header`,
+> sqlite3 del sistema) y `build/tlock` (port C validado con la suite existente).
+> `sessions-ls` execa `sl-fast` para los modos no interactivos y conserva Python
+> para el picker. Lo que sigue abajo es el plan completo original; el próximo
+> cuello medido es el subproceso `ps` (~60–150 ms), no el parseo.
+
 ## 0. Resumen y veredicto
 
 - El costo real está concentrado en tres cosas: el bucle de terminal (termios + ANSI, sin ncurses), la **tabla de ancho Unicode** y el **parseo de JSONL**. El resto es plomería conocida (`fork/exec`, `flock`, `sqlite3`, `ps`).
