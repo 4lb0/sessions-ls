@@ -38,6 +38,7 @@ or, equivalently:
 | `exec.c`    | `run()` (capture stdout, 5 s deadline) and a concurrent runner |
 | `tmux.c`    | `list-panes` parsing, capture-pane prompt filter |
 | `proc.c`    | `ps -eo pid=,ppid=,lstart=,command=` parsing, TUI detection, pane ownership |
+| `procsys.c` | native process snapshot (`/proc` on Linux, `libproc`/`sysctl` on macOS) + `TMUX_PANE` lookup |
 | `paths.c`   | the three index roots, `SESSION_LS_*` overrides, newest-jsonl listing |
 | `oc.c`      | opencode SQLite index (recursive CTE + legacy fallback) |
 | `claude.c`  | Claude Code JSONL tails |
@@ -53,10 +54,12 @@ Everything the reference implementation does in those modes:
 
 - `tmux list-panes -a -F <9 SEP-joined fields>` and `tmux capture-pane -p -t
   <pane> -S -12`, including the "last 10 non-blank lines" filter.
-- `ps -eo pid=,ppid=,lstart=,command=` (one whitespace split, `command` as the
-  tail), the 20-step ancestor walk, the `TMUX_PANE` fallback via
-  `ps eww -o pid=,command= -p …`, and the `(score, argc == 1)` preference when
-  two processes claim the same pane.
+- The process snapshot: pid, ppid, argv and start time.  It comes from the
+  kernel instead of `ps` (see below) and is interchangeable with
+  `ps -eo pid=,ppid=,lstart=,command=` + `ps eww -o pid=,command= -p …`, which
+  remain available as the fallback.  Same 20-step ancestor walk, same
+  `TMUX_PANE` fallback, same `(score, argc == 1)` preference when two
+  processes claim the same pane.
 - `looks_like_tui()` for opencode / claude / pi, with the same subcommand and
   flag tables.
 - opencode: the recursive `session_v2` CTE verbatim, the `session` fallback,
@@ -78,6 +81,50 @@ Everything the reference implementation does in those modes:
   and the `--count` counters.
 - `SESSION_LS_OPENCODE_DB`, `SESSION_LS_CLAUDE_DIR`, `SESSION_LS_PI_DIR`, and
   `HOME`/`NO_COLOR` handling.
+
+## Native process enumeration
+
+`ps -eo pid=,ppid=,lstart=,command=` costs ~65 ms for ~1 000 processes on
+macOS, which used to be the single biggest item.  `procsys.c` reads the same
+facts from the OS instead:
+
+| | Linux | macOS |
+|---|---|---|
+| pids | `readdir("/proc")` | `proc_listpids(PROC_ALL_PIDS)` |
+| ppid, start | `/proc/<pid>/stat` field 4, field 22 + `/proc/stat` `btime` | `proc_pidinfo(PROC_PIDTBSDINFO)` → `pbi_ppid`, `pbi_start_tvsec` |
+| argv | `/proc/<pid>/cmdline` (NUL separated) | `sysctl(KERN_PROCARGS2)`, skipping `argc`/`exec_path`/padding |
+| `TMUX_PANE` (orphans only) | `/proc/<pid>/environ` | the same `KERN_PROCARGS2` buffer |
+
+That is ~9 ms for ~900 processes (0.02 ms `proc_listpids`, ~1 ms
+`proc_pidinfo`, ~8 ms `KERN_PROCARGS2`).  The snapshot is taken while
+`tmux list-panes` and the SQLite index are in flight, so it is almost entirely
+hidden.
+
+Three deliberate details:
+
+- **Order.**  The list is sorted by pid because `ps` lists ascending pid and
+  the first process to claim a pane wins a score tie.
+- **Start time.**  Whole epoch seconds, exactly what `lstart` prints and
+  `time.mktime(time.strptime(...))` returns, so `last_activity` for an
+  unmatched pane stays byte-identical.
+- **Unreadable processes.**  A pid that `proc_pidinfo` refuses (other users'
+  processes, kernel tasks) is skipped.  They can never be an agent's ancestor
+  in a pane owned by the invoking user, and `ps`-mode stays one env var away.
+
+`SL_FAST_PS=1` forces the old `ps` path (useful with a fake `ps` on `PATH`);
+`SL_FAST_PS=0` is the explicit default.  Any platform without a backend
+(`#if !__APPLE__ && !__linux__`) compiles the `ps` path only.
+
+Two accepted differences from the `ps` parser, both only for exotic processes:
+
+- argv keeps its real element boundaries, so an argument (or `argv[0]`)
+  containing whitespace no longer splits into several tokens the way
+  `ps command=` + `str.split()` does.  For agents this is strictly more
+  accurate; it can only change `looks_like_tui`/`session_arg` for a process
+  whose title or path contains spaces.
+- The environment of processes that the kernel hides (some short-lived
+  platform binaries on macOS) is unavailable to both paths, so the
+  `TMUX_PANE` fallback matches `ps eww` there too.
 
 ## Known deviations
 
@@ -117,23 +164,26 @@ interpreter start-up and the JSON parsing, overlaps `ps` with
 `tmux list-panes`, loads the SQLite index while their output is parsed, and
 runs every `capture-pane` concurrently.
 
-Interleaved medians of 7 runs, load average ~11 on 8 cores:
+Interleaved medians of 10 runs, load average ~5 on 8 cores (`--count`):
 
-| | `--count`, median wall |
-|---|---|
-| `ps -eo …` alone | 62 ms |
-| `build/sl-fast --count` | **101 ms** (min 97) |
-| `python3 sessions-ls count` | **218 ms** (min 202) |
+| | median | min |
+|---|---|---|
+| `python3 sessions-ls count` (Python reference) | 258 ms | 237 ms |
+| `build/sl-fast --count`, before the native snapshot (`ps`) | 125 ms | 120 ms |
+| `build/sl-fast --count`, native snapshot | **60 ms** | **55 ms** |
+| of which `ps -eo pid=,ppid=,lstart=,command=` alone | 68 ms | 65 ms |
 
-~2.2x faster in wall clock (117 ms saved per invocation). Inside those 101 ms:
-`ps` + `tmux list-panes` 63 ms, parsing both 5 ms, SQLite 6 ms, the
-concurrent `capture-pane` batch 24 ms, process start-up and exec ~5 ms.
+So the native snapshot removes ~65 ms: 2.1x faster than the previous binary
+and 4.3x faster than the Python reference.  Inside the 60 ms: the native
+snapshot ~9.5 ms (overlapped with), `tmux list-panes` ~13 ms, SQLite ~6 ms,
+Claude/pi transcript tails + matching + the concurrent `capture-pane` batch
+~36 ms.
 
-The surviving cost is the `ps` subprocess, kept for behavioural parity.
-Reading `/proc/<pid>/{stat,cmdline}` on Linux or `sysctl(KERN_PROCARGS2)` on
-macOS is the next step (~3 ms on Linux per `docs/python-to-c.md`); cache the
-`fold_text`/`pane_hint` results and the transcript tails if this ever becomes
-hot inside `pase`.
+The floor is now `tmux` itself: `list-panes` ~13 ms and `capture-pane` ~7 ms
+per working pane (they run concurrently), plus the transcript tails.  The next
+levers would be caching transcript tails between invocations (they rarely
+change) and fetching `KERN_PROCARGS2` only for processes whose `pbi_comm` looks
+like an agent (~1 ms instead of ~8 ms) — both at some cost in fidelity.
 
 
 ## Testing notes
@@ -149,5 +199,10 @@ The behaviour was diffed against the Python script in three ways:
   unreadable files), several `HOME`s and the no-tmux / no-agent paths;
 - sanitized builds (`-fsanitize=address,undefined`) over the fixture and the
   live environment, a clean `gcc` build on Linux x86_64, and a warning-free
-  `i686-linux-gnu-gcc -m32 -fsyntax-only` compile.
+  `i686-linux-gnu-gcc -m32 -fsyntax-only` compile;
+- the native snapshot diffed process by process against `ps` (0 ppid and 0
+  start-time mismatches over ~900 shared pids), and the whole native path
+  compared with `SL_FAST_PS=1` and with the Python reference on macOS and,
+  inside a container, on Linux (real `/proc`, real `ps`, a fake `tmux` shim
+  because tmux 3.4 escapes `\x1f` in `-F` output).
 

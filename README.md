@@ -160,14 +160,18 @@ must not break the status bar. Wire it into `status-right` with
 ## Performance
 
 `collect()` is the expensive part, not Python itself: measured on this machine
-(9 agents, macOS arm64), the Python path takes ~200 ms warm and up to 2–5 s
+(10 agents, macOS arm64), the Python path takes ~230 ms warm and up to 2–5 s
 under load, because it shells out to `ps`/`tmux` and parses JSONL tails. The
-native `sl-fast` collector brings `count` down to ~100 ms and `--json`/`--plain`
-to a similar figure; the remaining time is almost entirely the `ps` subprocess.
+native `sl-fast` collector enumerates processes itself (`/proc` on Linux,
+`libproc`/`KERN_PROCARGS2` on macOS) instead of spawning `ps`, and brings
+`count` down to **~50 ms** direct, or **~85 ms** through `sessions-ls count`
+(the extra is Python startup). `--json`/`--plain` land in the same range.
+The remaining floor is `tmux` itself. `SL_FAST_PS=1` forces the old `ps` path.
 The picker still uses the Python implementation.
 
 ```bash
 SESSION_LS_FAST=python sessions-ls count   # force the Python path
+SL_FAST_PS=1 sessions-ls count             # native binary, ps fallback
 SESSION_LS_FAST=$(pwd)/build/sl-fast sessions-ls --json
 ```
 

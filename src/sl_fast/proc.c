@@ -165,6 +165,13 @@ Proc *sl_list_processes(size_t *n)
     size_t olen = 0;
     Proc *procs;
 
+    if (sl_native_available()) {
+        procs = sl_native_processes(n);
+        if (procs && *n > 0)
+            return procs;
+        free(procs);
+        *n = 0;
+    }
     if (sl_run(argv, &out, &olen) != 0) {
         free(out);
         *n = 0;
@@ -288,6 +295,11 @@ static char **pane_env_map(const int *pids, size_t n)
 
     if (n == 0)
         return NULL;
+    if (sl_native_available()) {
+        res = sl_native_environ(pids, n);
+        if (res)
+            return res;
+    }
     res = xcalloc(n, sizeof *res);
     sb_init(&listb);
     for (i = 0; i < n; i++) {

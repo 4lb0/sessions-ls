@@ -70,38 +70,52 @@ static pid_t spawn(char **argv, int *readfd)
     return pid;
 }
 
-void sl_run_many(SlJob *jobs, size_t n, int timeout_ms)
+void sl_run_begin(SlRun *run, SlJob *jobs, size_t n, int timeout_ms)
 {
-    pid_t *pids;
-    int *fds;
-    sbuf *bufs;
-    struct pollfd *pf;
-    size_t i, open_count = 0;
-    double deadline;
-    int timed_out = 0;
-    char tmp[65536];
+    size_t i;
 
+    run->jobs = jobs;
+    run->n = n;
+    run->pids = xcalloc(n ? n : 1, sizeof *run->pids);
+    run->fds = xmalloc((n ? n : 1) * sizeof *run->fds);
+    run->bufs = xcalloc(n ? n : 1, sizeof *run->bufs);
     for (i = 0; i < n; i++) {
         jobs[i].out = NULL;
         jobs[i].outlen = 0;
         jobs[i].ok = 0;
+        sb_init(&run->bufs[i]);
+        run->fds[i] = -1;
+        run->pids[i] = -1;
     }
-    if (n == 0)
+    run->deadline = monotonic_now() + (double)timeout_ms / 1000.0;
+    for (i = 0; i < n; i++)
+        run->pids[i] = spawn(jobs[i].argv, &run->fds[i]);
+}
+
+void sl_run_end(SlRun *run)
+{
+    SlJob *jobs = run->jobs;
+    size_t n = run->n;
+    pid_t *pids = run->pids;
+    int *fds = run->fds;
+    sbuf *bufs = run->bufs;
+    struct pollfd *pf;
+    size_t i, open_count = 0;
+    int timed_out = 0;
+    char tmp[65536];
+
+    if (n == 0) {
+        free(pids);
+        free(fds);
+        free(bufs);
+        run->pids = NULL;
+        run->fds = NULL;
+        run->bufs = NULL;
         return;
-    pids = xcalloc(n, sizeof *pids);
-    fds = xmalloc(n * sizeof *fds);
-    bufs = xcalloc(n, sizeof *bufs);
+    }
     pf = xcalloc(n, sizeof *pf);
     for (i = 0; i < n; i++) {
-        sb_init(&bufs[i]);
-        fds[i] = -1;
-        pids[i] = -1;
-    }
-    deadline = monotonic_now() + (double)timeout_ms / 1000.0;
-
-    for (i = 0; i < n; i++) {
-        pids[i] = spawn(jobs[i].argv, &fds[i]);
-        if (pids[i] >= 0)
+        if (fds[i] >= 0)
             open_count++;
     }
 
@@ -120,7 +134,7 @@ void sl_run_many(SlJob *jobs, size_t n, int timeout_ms)
         }
         if (!live)
             break;
-        left = deadline - monotonic_now();
+        left = run->deadline - monotonic_now();
         if (left <= 0.0) {
             timed_out = 1;
             break;
@@ -210,6 +224,16 @@ void sl_run_many(SlJob *jobs, size_t n, int timeout_ms)
     free(fds);
     free(bufs);
     free(pf);
+    run->pids = NULL;
+    run->fds = NULL;
+    run->bufs = NULL;
+}
+
+void sl_run_many(SlJob *jobs, size_t n, int timeout_ms)
+{
+    SlRun run;
+    sl_run_begin(&run, jobs, n, timeout_ms);
+    sl_run_end(&run);
 }
 
 int sl_run(char **argv, char **out, size_t *outlen)

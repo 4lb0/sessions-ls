@@ -6,8 +6,8 @@ Targets: **linux-i386**, **linux-x86_64**, **macos-arm64**, **macos-x86_64** (lo
 > Ya implementados: `build/sl-fast` (C, `--count`/`--json`/`--plain`/`--header`,
 > sqlite3 del sistema) y `build/tlock` (port C validado con la suite existente).
 > `sessions-ls` execa `sl-fast` para los modos no interactivos y conserva Python
-> para el picker. Lo que sigue abajo es el plan completo original; el próximo
-> cuello medido es el subproceso `ps` (~60–150 ms), no el parseo.
+> para el picker. La enumeración nativa de procesos (`/proc` / `libproc`) ya
+> reemplazó al subproceso `ps`: el piso ahora es `tmux`, no `ps` ni el parseo.
 
 ## 0. Resumen y veredicto
 

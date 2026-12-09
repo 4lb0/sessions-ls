@@ -112,14 +112,17 @@ Agent *sl_collect(size_t *n)
     memset(&used, 0, sizeof used);
     memset(&ccache_index, 0, sizeof ccache_index);
 
-    /* `ps` dominates the wall clock (~1 ms/process on macOS), so it runs
-     * concurrently with `tmux list-panes`; the sqlite index is then loaded
-     * while their output is parsed. */
+    /* The process snapshot used to be the expensive part (`ps` costs ~1 ms
+     * per process on macOS).  It is native now, so `tmux list-panes` is
+     * started first and the snapshot plus the sqlite index run while it
+     * works.  SL_FAST_PS=1 (or a platform without a backend) keeps the old
+     * `ps -eo ...` path, run concurrently with tmux as before. */
     {
         char *fmt = sl_panes_format();
         char *pane_argv[6];
-        char *ps_argv[4];
-        SlJob jobs[2];
+        SlJob pane_job;
+        size_t nprocs = 0;
+        Proc *procs = NULL;
 
         pane_argv[0] = (char *)"tmux";
         pane_argv[1] = (char *)"list-panes";
@@ -127,23 +130,39 @@ Agent *sl_collect(size_t *n)
         pane_argv[3] = (char *)"-F";
         pane_argv[4] = fmt;
         pane_argv[5] = NULL;
-        ps_argv[0] = (char *)"ps";
-        ps_argv[1] = (char *)"-eo";
-        ps_argv[2] = (char *)"pid=,ppid=,lstart=,command=";
-        ps_argv[3] = NULL;
-        jobs[0].argv = pane_argv;
-        jobs[1].argv = ps_argv;
-        sl_run_many(jobs, 2, 5000);
-        free(fmt);
-        {
-            size_t nprocs = 0;
-            Proc *procs = sl_parse_processes(jobs[1].out, jobs[1].outlen,
-                                             &nprocs);
-            free(jobs[1].out);
-            pl = sl_parse_panes(jobs[0].out, jobs[0].outlen);
+        pane_job.argv = pane_argv;
+
+        if (sl_native_available()) {
+            SlRun run;
+            sl_run_begin(&run, &pane_job, 1, 5000);
+            procs = sl_native_processes(&nprocs);
             oc = sl_opencode_sessions();
-            members = sl_agents_from(pl.items, pl.n, procs, nprocs, &nmen);
+            sl_run_end(&run);
+            if (!procs || nprocs == 0) {
+                /* Backend unavailable at run time: transparent ps fallback. */
+                free(procs);
+                procs = sl_list_processes(&nprocs);
+            }
+        } else {
+            char *ps_argv[4];
+            SlJob jobs[2];
+
+            ps_argv[0] = (char *)"ps";
+            ps_argv[1] = (char *)"-eo";
+            ps_argv[2] = (char *)"pid=,ppid=,lstart=,command=";
+            ps_argv[3] = NULL;
+            jobs[0] = pane_job;
+            jobs[1].argv = ps_argv;
+            sl_run_many(jobs, 2, 5000);
+            procs = sl_parse_processes(jobs[1].out, jobs[1].outlen, &nprocs);
+            free(jobs[1].out);
+            pane_job.out = jobs[0].out;
+            pane_job.outlen = jobs[0].outlen;
+            oc = sl_opencode_sessions();
         }
+        free(fmt);
+        pl = sl_parse_panes(pane_job.out, pane_job.outlen);
+        members = sl_agents_from(pl.items, pl.n, procs, nprocs, &nmen);
     }
     matches = xcalloc(pl.n ? pl.n : 1, sizeof *matches);
     agents = xcalloc(nmen ? nmen : 1, sizeof *agents);

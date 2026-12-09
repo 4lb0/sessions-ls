@@ -9,6 +9,7 @@
 
 #include <setjmp.h>
 #include <stdbool.h>
+#include <sys/types.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -164,6 +165,20 @@ typedef struct {
  * killing whatever is still alive once the deadline expires. */
 void sl_run_many(SlJob *jobs, size_t n, int timeout_ms);
 
+/* Two-phase form of the same thing: begin spawns every child, end waits and
+ * fills SlJob.out.  The gap is where the caller does its own work. */
+typedef struct {
+    SlJob *jobs;
+    size_t n;
+    pid_t *pids;
+    int *fds;
+    sbuf *bufs;
+    double deadline;
+} SlRun;
+
+void sl_run_begin(SlRun *run, SlJob *jobs, size_t n, int timeout_ms);
+void sl_run_end(SlRun *run);
+
 char *sl_which(const char *name); /* malloc'd path or NULL */
 
 /* ------------------------------------------------------------------ */
@@ -304,6 +319,16 @@ bool sl_is_question(const char *lowered);
 
 Proc *sl_parse_processes(const char *out, size_t len, size_t *n);
 Proc *sl_list_processes(size_t *n);
+
+/* Native process enumeration (no `ps` subprocess); SL_FAST_PS=1 disables it.
+ * Returns the same shape as sl_list_processes(): ppid, argv, started (epoch
+ * seconds, whole seconds like `lstart`).  NULL when unavailable. */
+bool sl_native_available(void);
+Proc *sl_native_processes(size_t *n);
+/* TMUX_PANE for each pid (NULL entries when unknown). */
+char **sl_native_environ(const int *pids, size_t n);
+/* re.search(r"TMUX_PANE=(%\d+)", buf) */
+char *sl_scan_tmux_pane(const char *buf, size_t len);
 bool sl_looks_like_tui(const Proc *p);
 
 /* One agent candidate: the pane it runs in and the process that owns it. */
