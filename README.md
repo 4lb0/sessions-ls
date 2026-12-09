@@ -23,6 +23,7 @@ sessions-ls | less       # pipeline: plain listing, newest activity first
 sessions-ls --plain      # same as above, explicitly
 sessions-ls --header     # plain listing with a header row
 sessions-ls --json       # machine readable
+sessions-ls count        # tmux status-bar counters (same as --count)
 sl                       # short alias for sessions-ls
 ```
 
@@ -125,7 +126,22 @@ current session or another one.
 --header           header row in plain mode
 --watch SECONDS    plain mode, reprint every N seconds
 --interval SECONDS interactive refresh interval (default 1)
+--count            tmux status-bar counters
 ```
 
 Environment overrides: `SESSION_LS_OPENCODE_DB`, `SESSION_LS_CLAUDE_DIR`,
 `SESSION_LS_PI_DIR`.
+
+## Status bar counters
+
+`sessions-ls --count` (or the `sessions-ls count` subcommand) prints the three
+counters for a tmux `#()` segment, with their colors:
+
+```
+#[bg=#282a36]  #[fg=#50fa7b]3 W  #[fg=#ff5555]1 B  #[fg=#6272a4]4 I
+```
+
+`W` is working, `B` is blocked (question or approval prompt) and `I` is idle.
+It prints nothing when no agent is running, and never fails: a broken counter
+must not break the status bar. Wire it into `status-right` with
+`#(~/bin/sessions-ls count)`.
