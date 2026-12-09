@@ -656,9 +656,35 @@ def _backend(cfg) -> str:
     backend = (getattr(cfg, "llm_backend", "ollama") or "ollama").strip().lower()
     if backend not in BACKEND_DEFAULTS:
         raise LLMUnavailable(
-            f"unknown llm backend {backend!r} (use ollama, deepseek or opencode)"
+            f"unknown llm backend {backend!r} "
+            "(use ollama, deepseek, opencode or pi)"
         )
+    if backend == "opencode" and _prefers_pi(cfg):
+        return "pi"
     return backend
+
+
+def _prefers_pi(cfg) -> bool:
+    """Use pi instead of the OpenCode CLI when it is installed.
+
+    OpenCode's ``run --archived`` keeps a summary run out of the session lists,
+    but the throwaway session still syncs to the mobile app. pi's
+    ``--no-session`` never records one at all. An empty ``pi_bin`` disables the
+    preference; ``[llm] prefer_pi = false`` keeps OpenCode.
+    """
+    if not getattr(cfg, "prefer_pi", True):
+        return False
+    binary = _pi_binary(cfg)
+    return bool(binary) and shutil.which(binary) is not None
+
+
+def _pi_binary(cfg) -> str:
+    return (getattr(cfg, "pi_bin", "pi") or "").strip()
+
+
+def effective_backend(cfg) -> str:
+    """The backend a run will actually use (pi may stand in for opencode)."""
+    return _backend(cfg)
 
 
 def _api_key(cfg) -> str:
@@ -692,6 +718,12 @@ def preflight(cfg) -> None:
         binary = (getattr(cfg, "opencode_bin", "") or "opencode").strip()
         if shutil.which(binary) is None:
             raise LLMUnavailable(f"opencode CLI not found: {binary}")
+    if backend == "pi":
+        binary = _pi_binary(cfg)
+        if not binary:
+            raise LLMUnavailable("pi backend selected but [llm] pi_bin is empty")
+        if shutil.which(binary) is None:
+            raise LLMUnavailable(f"pi CLI not found: {binary}")
 
 
 def _chat(cfg, messages: list[dict], schema=SNAPSHOT_SCHEMA,
@@ -704,6 +736,8 @@ def _chat(cfg, messages: list[dict], schema=SNAPSHOT_SCHEMA,
     backend = _backend(cfg)
     if backend == "opencode":
         return _chat_opencode(cfg, messages, json_mode=schema is not None)
+    if backend == "pi":
+        return _chat_pi(cfg, messages, json_mode=schema is not None)
     return _chat_openai(
         cfg, messages, backend, schema=schema, schema_name=schema_name
     )
@@ -820,6 +854,125 @@ def _chat_opencode(cfg, messages: list[dict], json_mode: bool = True) -> str:
         # Older CLIs do not report usage; keep the footer useful with a rough
         # estimate (~4 chars per token) instead of hiding the counter.
         USAGE.add(len(prompt) // 4, len(text) // 4, estimated=True)
+    return text
+
+
+def _chat_pi(cfg, messages: list[dict], json_mode: bool = True) -> str:
+    """Run the pi CLI in one-shot JSON mode and return its final text.
+
+    ``--no-session`` keeps the run ephemeral: unlike OpenCode's ``--archived``,
+    nothing appears in any session list, so PASE summaries never show up in the
+    mobile app. Tools, MCP servers, skills and context files are disabled so the
+    digest is the only input and the call stays fast and deterministic.
+    """
+    directive = (
+        OPENCODE_DIRECTIVE if json_mode
+        else "Do not use tools. Return only the requested plain text."
+    )
+    prompt = directive + "\n\n" + "\n\n".join(
+        str(message.get("content") or "")
+        for message in messages if message.get("content")
+    )
+    binary = _pi_binary(cfg)
+    if not binary:
+        raise LLMUnavailable("pi backend selected but [llm] pi_bin is empty")
+    model = (getattr(cfg, "llm_model", "") or "").strip()
+    command = [
+        binary, "-p", "--mode", "json", "--no-session", "--no-tools", "--no-mcp",
+        "--no-skills", "--no-prompt-templates", "--no-context-files",
+    ]
+    if model:
+        command.extend(["--model", model])
+    command.append(prompt)
+
+    timeout = max(0.1, float(getattr(cfg, "llm_timeout", 60.0) or 60.0))
+    try:
+        proc = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+        )
+    except subprocess.TimeoutExpired:
+        raise LLMUnavailable(f"pi timed out after {timeout:g}s") from None
+    except FileNotFoundError as exc:
+        raise LLMUnavailable(f"pi binary not found: {binary}") from exc
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise LLMUnavailable(f"could not run pi: {exc}") from exc
+
+    if proc.returncode != 0:
+        detail = _stderr_tail(proc.stderr)
+        raise LLMUnavailable(
+            f"pi exited with {proc.returncode}"
+            + (f": {detail}" if detail else "")
+        )
+    text = parse_pi_jsonl(proc.stdout)
+    if not text.strip():
+        detail = _stderr_tail(proc.stderr)
+        raise LLMInvalid(
+            "pi returned no text" + (f" (stderr: {detail})" if detail else "")
+        )
+    used_in, used_out = parse_pi_usage(proc.stdout)
+    if used_in or used_out:
+        USAGE.add(used_in, used_out)
+    else:
+        USAGE.add(len(prompt) // 4, len(text) // 4, estimated=True)
+    return text
+
+
+def parse_pi_usage(stdout: str) -> tuple[int, int]:
+    """Sum the token counts of every assistant ``message_end`` event."""
+    used_in = used_out = 0
+    for line in (stdout or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "message_end":
+            continue
+        message = event.get("message")
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        usage = message.get("usage")
+        if not isinstance(usage, dict):
+            continue
+        try:
+            used_in += max(0, int(usage.get("input") or 0))
+            used_out += max(0, int(usage.get("output") or 0))
+        except (TypeError, ValueError):
+            continue
+    return used_in, used_out
+
+
+def parse_pi_jsonl(stdout: str) -> str:
+    """Return the text of the last assistant ``message_end`` event."""
+    text = ""
+    for line in (stdout or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "message_end":
+            continue
+        message = event.get("message")
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            text = content
+        elif isinstance(content, list):
+            text = "".join(
+                part.get("text", "") for part in content
+                if isinstance(part, dict) and part.get("type") == "text"
+                and isinstance(part.get("text"), str)
+            )
     return text
 
 

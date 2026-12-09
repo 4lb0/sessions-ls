@@ -1,4 +1,4 @@
-"""Backend dispatch: Ollama/DeepSeek HTTP and the OpenCode CLI."""
+"""Backend dispatch: Ollama/DeepSeek HTTP, the OpenCode CLI and the pi CLI."""
 
 import json
 import os
@@ -275,3 +275,190 @@ class OpenCodeBackendTest(PaseTest):
         with self.assertRaises(analysis.LLMUnavailable) as caught:
             analysis._chat(self.cfg, [{"role": "user", "content": "hi"}])
         self.assertIn("unknown llm backend", str(caught.exception))
+
+
+def pi_jsonl(text: str, usage: dict | None = None,
+             thinking: str = "") -> str:
+    """A minimal pi ``--mode json`` stream ending with one assistant message."""
+    message = {
+        "role": "assistant",
+        "content": [{"type": "text", "text": text}],
+    }
+    if usage is not None:
+        message["usage"] = usage
+    lines = [
+        {"type": "session", "id": "sess-1"},
+        {"type": "agent_start"},
+        {"type": "turn_start"},
+    ]
+    if thinking:
+        lines.append({"type": "message_end", "message": {
+            "role": "assistant",
+            "content": [{"type": "thinking", "thinking": thinking}],
+        }})
+    lines.extend([
+        {"type": "message_end", "message": message},
+        {"type": "turn_end", "message": message},
+        {"type": "agent_end", "messages": [message]},
+    ])
+    return "\n".join(json.dumps(event) for event in lines) + "\n"
+
+
+class PiBackendTest(PaseTest):
+    def setUp(self):
+        super().setUp()
+        self.cfg.no_llm = False
+        self.cfg.llm_backend = "pi"
+        self.cfg.llm_model = "opencode-go/deepseek-v4.1-flash"
+
+    def fake_binary(self, stdout="", stderr="", code=0, sleep=0.0,
+                    args_file=None):
+        path = self.tmp / "fake-pi"
+        lines = ["#!/usr/bin/env python3", "import json, sys, time"]
+        if args_file is not None:
+            lines.append(
+                f"open({str(args_file)!r}, 'w').write(json.dumps(sys.argv[1:]))"
+            )
+        if sleep:
+            lines.append(f"time.sleep({sleep})")
+        if stdout:
+            lines.append(f"sys.stdout.write({stdout!r})")
+        if stderr:
+            lines.append(f"sys.stderr.write({stderr!r})")
+        lines.append(f"sys.exit({code})")
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        path.chmod(0o755)
+        self.cfg.pi_bin = str(path)
+        return path
+
+    def test_text_is_read_from_the_assistant_message(self):
+        self.fake_binary(stdout=pi_jsonl('{"why_goal":"x"}', thinking="hmm"))
+        content = analysis._chat(
+            self.cfg, [{"role": "user", "content": "hi"}]
+        )
+        self.assertEqual(content, '{"why_goal":"x"}')
+
+    def test_usage_is_counted(self):
+        analysis.USAGE.reset()
+        self.fake_binary(stdout=pi_jsonl(
+            VALID, usage={"input": 1234, "output": 321}
+        ))
+        analysis._chat(self.cfg, [{"role": "user", "content": "hi"}])
+        usage = analysis.USAGE.snapshot()
+        self.assertEqual((usage["input"], usage["output"]), (1234, 321))
+        self.assertFalse(usage["estimated"])
+
+    def test_missing_usage_falls_back_to_an_estimate(self):
+        analysis.USAGE.reset()
+        self.fake_binary(stdout=pi_jsonl(VALID))
+        analysis._chat(self.cfg, [{"role": "user", "content": "x" * 400}])
+        usage = analysis.USAGE.snapshot()
+        self.assertGreater(usage["total"], 0)
+        self.assertTrue(usage["estimated"])
+
+    def test_command_is_ephemeral_and_tool_free(self):
+        args_file = self.tmp / "args.json"
+        marker = self.tmp / "injected"
+        payload = f'; touch {marker}; echo "$(touch {marker})"'
+        self.fake_binary(stdout=pi_jsonl(VALID), args_file=args_file)
+
+        content = analysis._chat(self.cfg, [
+            {"role": "system", "content": "system instructions"},
+            {"role": "user", "content": "digest " + payload},
+        ])
+        self.assertIn("Fix the login bug", content)
+        args = json.loads(args_file.read_text())
+        self.assertEqual(args[0], "-p")
+        self.assertEqual(args[args.index("--mode") + 1], "json")
+        self.assertIn("--no-session", args)
+        self.assertIn("--no-tools", args)
+        self.assertIn("--no-mcp", args)
+        self.assertIn("--no-context-files", args)
+        self.assertEqual(args[args.index("--model") + 1],
+                         self.cfg.llm_model)
+        prompt = args[-1]
+        self.assertTrue(prompt.startswith(
+            "Do not use tools. Return only the requested JSON."
+        ))
+        self.assertIn("system instructions", prompt)
+        self.assertIn(payload, prompt)  # one argv element, never a shell
+        self.assertFalse(marker.exists())
+
+    def test_non_zero_exit_includes_the_stderr_tail(self):
+        self.fake_binary(stderr="provider exploded\nsecond line\n", code=3)
+        with self.assertRaises(analysis.LLMUnavailable) as caught:
+            analysis._chat(self.cfg, [{"role": "user", "content": "hi"}])
+        message = str(caught.exception)
+        self.assertIn("3", message)
+        self.assertIn("provider exploded", message)
+
+    def test_empty_text_is_invalid(self):
+        self.fake_binary(stdout=pi_jsonl(""))
+        with self.assertRaises(analysis.LLMInvalid):
+            analysis._chat(self.cfg, [{"role": "user", "content": "hi"}])
+
+    def test_timeout_is_reported(self):
+        self.cfg.llm_timeout = 0.2
+        self.fake_binary(sleep=5, stdout=pi_jsonl(VALID))
+        with self.assertRaises(analysis.LLMUnavailable) as caught:
+            analysis._chat(self.cfg, [{"role": "user", "content": "hi"}])
+        self.assertIn("timed out", str(caught.exception))
+
+    def test_missing_binary_is_reported(self):
+        self.cfg.pi_bin = str(self.tmp / "does-not-exist")
+        with self.assertRaises(analysis.LLMUnavailable) as caught:
+            analysis._chat(self.cfg, [{"role": "user", "content": "hi"}])
+        self.assertIn("not found", str(caught.exception))
+
+    def test_empty_pi_bin_is_a_clear_error(self):
+        self.cfg.pi_bin = ""
+        with self.assertRaises(analysis.LLMUnavailable) as caught:
+            analysis._chat(self.cfg, [{"role": "user", "content": "hi"}])
+        self.assertIn("pi_bin is empty", str(caught.exception))
+
+
+class PiPreferenceTest(PaseTest):
+    def setUp(self):
+        super().setUp()
+        self.cfg.no_llm = False
+        self.cfg.llm_backend = "opencode"
+        self.cfg.llm_model = "opencode-go/deepseek-v4.1-flash"
+        self.cfg.prefer_pi = True
+
+    def fake_pi(self, text: str = VALID):
+        path = self.tmp / "fake-pi"
+        path.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            f"print(json.dumps({{'type': 'message_end', 'message': "
+            f"{{'role': 'assistant', 'content': [{{'type': 'text', "
+            f"'text': {text!r}}}]}}}}))\n",
+            encoding="utf-8",
+        )
+        path.chmod(0o755)
+        self.cfg.pi_bin = str(path)
+        return path
+
+    def test_installed_pi_stands_in_for_opencode(self):
+        self.fake_pi()
+        self.cfg.opencode_bin = str(self.tmp / "does-not-exist")
+        self.assertEqual(analysis.effective_backend(self.cfg), "pi")
+        analysis.preflight(self.cfg)  # must not demand the opencode binary
+        content = analysis._chat(
+            self.cfg, [{"role": "user", "content": "hi"}]
+        )
+        self.assertIn("Fix the login bug", content)
+
+    def test_prefer_pi_false_keeps_opencode(self):
+        self.fake_pi()
+        self.cfg.prefer_pi = False
+        self.cfg.opencode_bin = str(self.tmp / "does-not-exist")
+        self.assertEqual(analysis.effective_backend(self.cfg), "opencode")
+        with self.assertRaises(analysis.LLMUnavailable) as caught:
+            analysis._chat(self.cfg, [{"role": "user", "content": "hi"}])
+        self.assertIn("opencode", str(caught.exception))
+
+    def test_missing_pi_binary_keeps_opencode(self):
+        self.cfg.pi_bin = str(self.tmp / "does-not-exist")
+        self.assertEqual(analysis.effective_backend(self.cfg), "opencode")
+

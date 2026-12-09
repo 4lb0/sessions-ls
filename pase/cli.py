@@ -126,7 +126,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     def summary_args(parser) -> None:
         parser.add_argument(
-            "--backend", choices=("ollama", "deepseek", "opencode"),
+            "--backend", choices=("ollama", "deepseek", "opencode", "pi"),
             default=None, help="override [llm] backend for this run")
         parser.add_argument("--model", default=None,
                             help="override the model for this run")
@@ -151,9 +151,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="write conversation-only session summaries (explicit, opt-in)",
         description="Summarize live sessions from user/assistant conversation "
                     "only. Sends a bounded digest to the configured backend: "
-                    "api.deepseek.com with --backend deepseek, the OpenCode CLI "
+                    "api.deepseek.com with --backend deepseek, the pi CLI with "
+                    "--backend pi (ephemeral, no session), the OpenCode CLI "
                     "with --backend opencode (each run creates an archived "
-                    "session), or local Ollama by default. Never creates work "
+                    "session), or local Ollama by default. When pi is installed "
+                    "it stands in for the opencode backend. Never creates work "
                     "items.",
     )
     summary_args(p)
@@ -643,8 +645,12 @@ def _split(conn, cfg, item_id: str, session_ref: str) -> int:
 
 def _summary_json(cfg, payloads: list[dict], total: int, failed: int,
                   stopped: bool) -> None:
+    try:
+        backend = analysis.effective_backend(cfg)
+    except analysis.LLMUnavailable:
+        backend = cfg.llm_backend
     print(json.dumps({
-        "backend": cfg.llm_backend,
+        "backend": backend,
         "model": cfg.llm_model,
         "pending": total,
         "count": sum(1 for payload in payloads if not payload.get("error")),

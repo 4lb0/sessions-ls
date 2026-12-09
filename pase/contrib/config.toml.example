@@ -34,7 +34,18 @@
 # Also valid: "deepseek/deepseek-v4-pro" (uses the auth stored in OpenCode)
 # and "opencode/deepseek-v4.1-flash".
 # opencode_bin = "opencode"
-# Each run creates an archived OpenCode session (it stays out of session lists).
+# Each run creates an archived OpenCode session (out of session lists).
+# When pi is installed, PASE uses pi instead (ephemeral, no session at all);
+# set prefer_pi = false to keep the OpenCode CLI.
+# prefer_pi = true
+# pi_bin = "pi"
+
+# --- pi CLI ----------------------------------------------------------------
+# backend = "pi"
+# model = "opencode-go/deepseek-v4.1-flash"
+# `pi -p --no-session` is ephemeral: nothing appears in desktop/mobile session
+# lists. Tools, MCP servers, skills and context files are disabled for the run.
+# pi_bin = "pi"
 
 timeout = 60
 max_digest_chars = 6000

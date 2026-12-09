@@ -1018,6 +1018,7 @@ class PtySummarySmokeTest(PaseTest):
             "[llm]\n"
             'backend = "opencode"\n'
             f'opencode_bin = "{backend}"\n'
+            "prefer_pi = false\n"
             'model = "fake-model"\n'
             "timeout = 10\n"
             "[live]\n"

@@ -19,7 +19,7 @@ _TRUTHY = {"1", "true", "yes", "on"}
 # Every backend is reachable through the same ``analysis._chat`` entry point.
 # ``ollama`` is the default and also covers any generic OpenAI-compatible
 # endpoint; ``deepseek`` is the hosted OpenAI-compatible API; ``opencode``
-# shells out to the OpenCode CLI.
+# shells out to the OpenCode CLI; ``pi`` shells out to the pi CLI.
 BACKEND_DEFAULTS = {
     "ollama": {
         "base_url": "http://127.0.0.1:11434/v1",
@@ -35,6 +35,12 @@ BACKEND_DEFAULTS = {
         "api_key_env": "DEEPSEEK_API_KEY",
     },
     "opencode": {
+        "base_url": "",
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "api_key": "",
+        "api_key_env": "",
+    },
+    "pi": {
         "base_url": "",
         "model": "opencode-go/deepseek-v4.1-flash",
         "api_key": "",
@@ -87,6 +93,11 @@ class Config:
     llm_api_key: str = "ollama"
     llm_api_key_env: str = ""
     opencode_bin: str = "opencode"
+    pi_bin: str = "pi"
+    # ``pi -p --no-session`` never records a session, unlike OpenCode's
+    # ``--archived`` runs, which still sync to the mobile app. When both CLIs
+    # are installed, prefer pi for the ``opencode`` backend.
+    prefer_pi: bool = True
     llm_timeout: float = 60.0
     no_llm: bool = False
     llm_retry_seconds: int = 300
@@ -129,7 +140,8 @@ def normalize_backend(value: str | None) -> str:
     backend = (value or "ollama").strip().lower()
     if backend not in BACKEND_DEFAULTS:
         raise ConfigError(
-            f"unknown llm backend {value!r} (use ollama, deepseek or opencode)"
+            f"unknown llm backend {value!r} "
+            "(use ollama, deepseek, opencode or pi)"
         )
     return backend
 
@@ -255,6 +267,8 @@ def load_config(path: str | Path | None = None) -> Config:
             llm_api_key=api_key,
             llm_api_key_env=api_key_env,
             opencode_bin=str(llm.get("opencode_bin") or Config.opencode_bin),
+            pi_bin=str(llm.get("pi_bin", Config.pi_bin)),
+            prefer_pi=bool(llm.get("prefer_pi", Config.prefer_pi)),
             llm_timeout=float(llm.get("timeout", Config.llm_timeout)),
             no_llm=llm.get("enabled", True) is False,
             llm_retry_seconds=int(

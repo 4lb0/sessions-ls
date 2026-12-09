@@ -31,6 +31,8 @@ class BackendConfigTest(PaseTest):
         self.assertEqual(cfg.llm_model, "gemma3:1b")
         self.assertEqual(cfg.llm_api_key, "ollama")
         self.assertEqual(cfg.opencode_bin, "opencode")
+        self.assertEqual(cfg.pi_bin, "pi")
+        self.assertTrue(cfg.prefer_pi)
 
     def test_deepseek_block_supplies_defaults_and_env_key(self):
         with mock.patch.dict(
@@ -93,6 +95,18 @@ class BackendConfigTest(PaseTest):
             )
         self.assertEqual(cfg.llm_model, "opencode-go/deepseek-v4.1-flash")
         self.assertEqual(cfg.opencode_bin, "/opt/bin/opencode")
+        self.assertEqual(cfg.llm_api_key, "")
+
+    def test_pi_defaults_and_binary(self):
+        with mock.patch.dict(os.environ, CLEAR_LLM_ENV):
+            cfg = self.load(
+                '[llm]\nbackend = "pi"\n'
+                'pi_bin = "/opt/bin/pi"\n'
+                'prefer_pi = false\n'
+            )
+        self.assertEqual(cfg.llm_model, "opencode-go/deepseek-v4.1-flash")
+        self.assertEqual(cfg.pi_bin, "/opt/bin/pi")
+        self.assertFalse(cfg.prefer_pi)
         self.assertEqual(cfg.llm_api_key, "")
 
     def test_unknown_backend_is_a_config_error(self):

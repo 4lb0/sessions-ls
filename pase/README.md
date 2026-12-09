@@ -95,7 +95,7 @@ pase unlink <session>
 pase merge <source> <target>
 pase split <id> <session>
 pase sync [--analyze] [--watch] [--interval N]
-pase summarize [--backend ollama|deepseek|opencode] [--model M] [--session REF]
+pase summarize [--backend ollama|deepseek|opencode|pi] [--model M] [--session REF]
                [--pending] [--all] [--json] [--timeout S]
 pase analyze ...           # alias for `pase summarize` (kept for muscle memory)
 pase tui                   # optional full-screen live/returns view (needs a TTY)
@@ -465,6 +465,7 @@ pase summarize --all                  # every pending session (no cap)
 pase summarize --session claude:abc123  # one session, even if cached
 pase summarize --json                 # machine-readable report
 pase summarize --backend deepseek     # per-run backend override
+pase summarize --backend pi           # ephemeral pi run (no session created)
 pase summarize --backend opencode --model deepseek/deepseek-v4-pro
 ```
 
@@ -520,6 +521,7 @@ and only points at the hint while live sessions are still `[unsummarized]`.
 | `ollama` (default) | `POST {base_url}/chat/completions` | `gemma3:1b` | `[llm] api_key` / `PASE_LLM_API_KEY` (optional) |
 | `deepseek` | `POST https://api.deepseek.com/chat/completions` | `deepseek-flash` (or `deepseek-v4-pro`) | `[llm] api_key` or `DEEPSEEK_API_KEY` |
 | `opencode` | `opencode run --format json --archived --model …` | `opencode-go/deepseek-v4.1-flash` | OpenCode's own stored auth |
+| `pi` | `pi -p --mode json --no-session --no-tools --model …` | `opencode-go/deepseek-v4.1-flash` | pi's own stored auth |
 
 `PASE_LLM_BACKEND`, `PASE_LLM_MODEL`, `PASE_LLM_BASE_URL` and
 `PASE_LLM_API_KEY` override the file. `pase summarize --backend/--model`
@@ -543,7 +545,15 @@ and only points at the hint while live sessions are still `[unsummarized]`.
   DeepSeek auth) and `opencode/deepseek-v4.1-flash`. Set `[llm] opencode_bin`
   if the binary is not on `PATH`. PASE never reads OpenCode's auth files or DB;
   **each run creates an archived OpenCode session** as a side effect (archived
-  so it stays out of the session lists).
+  so it stays out of the session lists, though it still syncs to the mobile app).
+- **pi** shells out the same way: `pi -p --mode json --no-session --no-tools
+  --no-mcp --no-skills --no-prompt-templates --no-context-files --model <model>
+  <prompt>`. `--no-session` makes the run **ephemeral**: nothing is written to
+  pi's session store, so PASE summaries never appear in the desktop or mobile
+  session lists and no project files (`AGENTS.md`, skills, MCP servers, tools)
+  leak into the prompt. Set `[llm] pi_bin` if the binary is not on `PATH`.
+  When `[llm] backend = "opencode"` and `pi` is installed, PASE uses `pi`
+  instead (this is the default; `prefer_pi = false` keeps OpenCode).
 
 If `[llm] enabled = false` (or `PASE_NO_LLM=1`), `pase summarize` fails clearly
 without calling anything and sync keeps writing deterministic snapshots. The
@@ -588,11 +598,22 @@ api_key_env = "DEEPSEEK_API_KEY"
 backend = "opencode"
 model = "opencode-go/deepseek-v4.1-flash"
 opencode_bin = "opencode"
-# Each run creates an archived OpenCode session.
+# Each run creates an archived OpenCode session...
+# ...unless pi is installed: PASE prefers `pi` (ephemeral, no session).
+# pi_bin = "pi"            # empty disables the preference
+# prefer_pi = false        # force the opencode backend above
+```
+
+```toml
+[llm]
+backend = "pi"
+model = "opencode-go/deepseek-v4.1-flash"
+pi_bin = "pi"
+# Ephemeral: `pi -p --no-session`, nothing shows up in session lists.
 ```
 
 `pase/contrib/config.toml.example` is the full file with commented blocks for
-all three backends, plus `[discovery]`, `[sync]` and `[inbox]`.
+all four backends, plus `[discovery]`, `[sync]` and `[inbox]`.
 
 ### The 2k-context constraint (important)
 

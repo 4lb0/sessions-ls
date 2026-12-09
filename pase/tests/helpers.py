@@ -54,6 +54,9 @@ class PaseTest(unittest.TestCase):
         self.cfg.no_llm = True
         self.cfg.llm_timeout = 2
         self.cfg.hide_working = True
+        # The host may have pi installed; tests that exercise the OpenCode
+        # backend must not silently switch. Preference tests opt back in.
+        self.cfg.prefer_pi = False
 
     # -- helpers -------------------------------------------------------
     def legacy_defaults(self) -> None:
