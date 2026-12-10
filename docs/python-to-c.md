@@ -5,7 +5,8 @@ Targets: **linux-i386**, **linux-x86_64**, **macos-arm64**, **macos-x86_64** (lo
 > **Estado (dic 2026).** La TUI de `sessions-ls` y `pase` quedan en Python.
 > Ya implementados: `build/sl-fast` (C, `--count`/`--json`/`--plain`/`--header`,
 > sqlite3 del sistema). `tlock` y `tlock-monitor` se movieron a su propio repo
-> ([4lb0/tlock](https://github.com/4lb0/tlock)) con su release C.
+> ([4lb0/tlock](https://github.com/4lb0/tlock)) con su release C, y `pase` a
+> ([4lb0/pase](https://github.com/4lb0/pase)).
 > `sessions-ls` execa `sl-fast` para los modos no interactivos y conserva Python
 > para el picker. La enumeración nativa de procesos (`/proc` / `libproc`) ya
 > reemplazó al subproceso `ps`: el piso ahora es `tmux`, no `ps` ni el parseo.
