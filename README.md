@@ -19,7 +19,7 @@ curl -fsSL https://raw.githubusercontent.com/4lb0/sessions-ls/main/install.sh | 
 The installer detects Linux x86_64 / i386 or macOS (universal arm64+x86_64),
 downloads the matching tarball from the latest GitHub release, verifies
 `SHA256SUMS`, installs into `~/.local/share/sessions-ls` and links
-`~/.local/bin/{sessions-ls,sl,sl-fast,tlock,tlock-monitor}`. Use
+`~/.local/bin/{sessions-ls,sl,sl-fast}`. Use
 `PREFIX=/usr/local` for a system-wide install, or `SESSIONS_LS_BIN=…` to change
 the link directory.
 
@@ -58,8 +58,11 @@ found next to `sessions-ls`, in `build/`, or on `PATH`; disable it with
 `sessions-ls` is a small POSIX `sh` dispatcher: it sends `count`, `--json`,
 `--plain` and piped output to `build/sl-fast`, and execs `sessions-ls.py` for
 the interactive picker, `--watch` and `--help`. That keeps the tmux status bar
-from paying the Python startup on every refresh. `tlock` has a C port too
-(`make build/tlock`).
+from paying the Python startup on every refresh.
+
+`tlock` and `tlock-monitor` now live in their own repo:
+[4lb0/tlock](https://github.com/4lb0/tlock), with its own releases and
+installer.
 
 ## Usage
 

@@ -21,17 +21,10 @@ SQLITE_OBJ := $(if $(SQLITE_SRC),$(BUILD)/sqlite3.o)
 VERSION_DEF := -DSL_VERSION='"$(VERSION)"'
 
 .PHONY: all clean
-all: $(BUILD)/tlock
-ifneq ($(SL_FAST_SRC),)
 all: $(BUILD)/sl-fast
-endif
 
 $(BUILD):
 	mkdir -p $(BUILD)
-
-$(BUILD)/tlock: src/tlock/tlock.c | $(BUILD)
-	$(CC) $(CSTD) $(WARN) $(OPT) $(CFLAGS_EXTRA) \
-		-o $@ $< $(LDFLAGS_EXTRA)
 
 $(BUILD)/sqlite3.o: $(SQLITE_SRC) | $(BUILD)
 	$(CC) $(CSTD) $(WARN) $(OPT) $(SQLITE_CFLAGS) $(CFLAGS_EXTRA) \

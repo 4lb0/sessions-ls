@@ -56,7 +56,7 @@ case $target in
              SQLITE_CFLAGS="-I$SQLITE_DIR" \
              SQLITE_LIBS= \
              LDFLAGS_EXTRA="-static -s"
-        file build/sl-fast build/tlock
+        file build/sl-fast
         ;;
     macos-universal)
         # Force the SDK's universal libsqlite3: a Homebrew sqlite3 in
@@ -64,7 +64,6 @@ case $target in
         make CC="clang -arch arm64 -arch x86_64 -mmacosx-version-min=11.0" \
              SQLITE_CFLAGS= SQLITE_LIBS=-lsqlite3
         lipo -archs build/sl-fast
-        lipo -archs build/tlock
         ;;
 esac
 
@@ -73,10 +72,9 @@ trap 'rm -rf "$stage"' EXIT
 app=$stage/sessions-ls
 mkdir -p "$app"
 
-cp sessions-ls sessions-ls.py tlock-monitor README.md LICENSE TLOCK.md install.sh "$app/"
-cp build/sl-fast build/tlock "$app/"
-chmod +x "$app/sessions-ls" "$app/sessions-ls.py" "$app/tlock-monitor" \
-         "$app/sl-fast" "$app/tlock"
+cp sessions-ls sessions-ls.py README.md LICENSE install.sh "$app/"
+cp build/sl-fast "$app/"
+chmod +x "$app/sessions-ls" "$app/sessions-ls.py" "$app/sl-fast" "$app/install.sh"
 printf '%s\n' "$VERSION" > "$app/VERSION"
 
 mkdir -p dist

@@ -30,7 +30,6 @@ jobs:
         if: matrix.target == 'linux-x86_64'
         run: |
           ./build/sl-fast --version
-          ./build/tlock --check
       - name: smoke (i386)
         if: matrix.target == 'linux-i386'
         run: |

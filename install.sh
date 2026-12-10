@@ -71,25 +71,22 @@ else
 fi
 
 mkdir -p "$APPDIR" "$BINDIR"
-for f in sessions-ls sessions-ls.py sl-fast tlock tlock-monitor; do
+for f in sessions-ls sessions-ls.py sl-fast; do
     [ -f "$src/$f" ] || die "missing $f in $src"
     cp -f "$src/$f" "$APPDIR/$f"
 done
-chmod +x "$APPDIR/sessions-ls" "$APPDIR/sessions-ls.py" \
-         "$APPDIR/sl-fast" "$APPDIR/tlock" "$APPDIR/tlock-monitor"
+chmod +x "$APPDIR/sessions-ls" "$APPDIR/sessions-ls.py" "$APPDIR/sl-fast"
 
 ln -sfn "$APPDIR/sessions-ls" "$BINDIR/sessions-ls"
 ln -sfn "$APPDIR/sessions-ls" "$BINDIR/sl"
 ln -sfn "$APPDIR/sl-fast" "$BINDIR/sl-fast"
-ln -sfn "$APPDIR/tlock" "$BINDIR/tlock"
-ln -sfn "$APPDIR/tlock-monitor" "$BINDIR/tlock-monitor"
 
 if ! command -v python3 >/dev/null 2>&1; then
     say "warning: python3 not found; the interactive picker needs it"
 fi
 
 say "==> installed in $APPDIR"
-say "    links: $BINDIR/{sessions-ls,sl,sl-fast,tlock,tlock-monitor}"
+say "    links: $BINDIR/{sessions-ls,sl,sl-fast}"
 case :$PATH: in
     *":$BINDIR:"*) ;;
     *) say "    add $BINDIR to PATH to use them" ;;
