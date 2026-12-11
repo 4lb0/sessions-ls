@@ -1,6 +1,7 @@
 /* pi.c — pi session transcripts (64 KiB head + 256 KiB tail scan). */
 #include "common.h"
 
+#include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -144,6 +145,39 @@ static char *first_line(const char *s)
     return xstrdup(s);
 }
 
+/* PASE's summarizer sessions must not become candidates for a live pane. */
+static bool is_pase_summary(const char *name, const char *first_user)
+{
+    static const char *markers[] = {
+        "do not use tools. return only the requested",
+        "you write terse, conservative session handoff notes",
+        "you compress coding-session conversations",
+        "you are a terse work-continuity analyst", NULL};
+    char *title = xstrdup(name && name[0] ? name : "");
+    char *first = xstrdup(first_user && first_user[0] ? first_user : "");
+    bool hit = false;
+    size_t i;
+
+    for (i = 0; title[i]; i++)
+        title[i] = (char)tolower((unsigned char)title[i]);
+    for (i = 0; first[i]; i++)
+        first[i] = (char)tolower((unsigned char)first[i]);
+    if (strcmp(title, "pase summary") == 0 ||
+        strncmp(title, "pase summary ", 13) == 0)
+        hit = true;
+    if (!hit && first[0]) {
+        for (i = 0; markers[i]; i++) {
+            if (strstr(first, markers[i]) != NULL) {
+                hit = true;
+                break;
+            }
+        }
+    }
+    free(title);
+    free(first);
+    return hit;
+}
+
 static Session *pi_info(const char *path)
 {
     sl_stat_t st;
@@ -228,6 +262,14 @@ static Session *pi_info(const char *path)
     json_arena_reset();
     free(lines);
     free(head);
+
+    if (is_pase_summary(name, first_user)) {
+        free(name);
+        free(first_user);
+        free(header_id);
+        free(header_ts);
+        return NULL;
+    }
 
     tail = sl_read_tail(path, PI_MAX_TAIL, &tlen, &ttrunc);
     lines = sl_split_lines(tail, tlen, &nlines, ttrunc, false);

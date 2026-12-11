@@ -149,6 +149,10 @@ agent kind / age columns are dropped before the session name is cut.
   (e.g. `playful-wizard`).
 * **prompts**: the bottom lines of the pane are checked for permission
   prompts (`approval`) and interactive question dialogs (`question`).
+* **PASE summarizer runs**: one-shot calls made by `pase` (the
+  `Do not use tools. Return only the requested…` prompt, `pi -p`,
+  `--no-session`, `opencode run`) are never treated as live agents or pi
+  sessions, so they cannot show up in the picker or the counters.
 
 No dependencies beyond the Python 3 standard library.
 

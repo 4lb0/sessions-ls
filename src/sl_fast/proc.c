@@ -23,7 +23,15 @@ static const char *PI_SUBCOMMANDS[] = {
 
 static const char *PI_NON_TUI[] = {
     "-p", "--print", "--export", "--list-models", "--version",
-    "-v", "--help",  "-h",       NULL};
+    "-v", "--help",  "-h",       "--no-session", "-ns", NULL};
+
+/* PASE's one-shot summarizer prompts. A process carrying one is never a live
+ * agent, whatever flags the CLI happened to leave in its argv. */
+static const char *PASE_PROMPT_MARKERS[] = {
+    "Do not use tools. Return only the requested",
+    "You write terse, conservative session handoff notes",
+    "You compress coding-session conversations",
+    "You are a terse work-continuity analyst", NULL};
 
 static bool in_list(const char *s, size_t n, const char **list)
 {
@@ -57,6 +65,13 @@ bool sl_looks_like_tui(const Proc *p)
         return false;
     base = sl_basename_ptr(p->argv[0]);
     /* Never match the helper daemons / non interactive invocations. */
+    for (i = 1; i < p->argc; i++) {
+        int m;
+        for (m = 0; PASE_PROMPT_MARKERS[m]; m++) {
+            if (strstr(p->argv[i], PASE_PROMPT_MARKERS[m]) != NULL)
+                return false;
+        }
+    }
     for (i = 1; i < p->argc; i++) {
         if (strcmp(p->argv[i], "serve") == 0 ||
             strcmp(p->argv[i], "daemon") == 0)

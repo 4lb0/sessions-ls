@@ -120,8 +120,18 @@ PI_SUBCOMMANDS = {
 }
 PI_NON_TUI = {
     "-p", "--print", "--export", "--list-models", "--version", "-v", "--help",
-    "-h",
+    "-h", "--no-session", "-ns",
 }
+
+# PASE summarizes sessions by shelling out to these CLIs. Those runs must never
+# appear as an interactive agent, even when a flag combination slips through the
+# non-TUI lists above.
+PASE_PROMPT_MARKERS = (
+    "Do not use tools. Return only the requested",
+    "You write terse, conservative session handoff notes",
+    "You compress coding-session conversations",
+    "You are a terse work-continuity analyst",
+)
 
 SKIP_TYPES = {
     "mode", "permission-mode", "session-owner", "file-history-snapshot", "summary",
@@ -278,6 +288,10 @@ def looks_like_tui(proc: Proc) -> bool:
     argv = proc.argv
     base = os.path.basename(argv[0])
     args = argv[1:]
+    # PASE's summarizer calls are one-shot prompts: never a live agent.
+    joined = " ".join(args)
+    if any(marker in joined for marker in PASE_PROMPT_MARKERS):
+        return False
     # Never match the helper daemons / non interactive invocations.
     if "serve" in args or "daemon" in args or "pty" in " ".join(args):
         return False
@@ -658,6 +672,16 @@ def message_text(message: dict) -> str:
     return ""
 
 
+def is_pase_summary(title: str = "", first_user: str = "") -> bool:
+    """Whether a transcript belongs to one of PASE's one-shot summarizers."""
+    text = " ".join(str(title or "").casefold().split())
+    if text == "pase summary" or text.startswith("pase summary "):
+        return True
+    first = " ".join(str(first_user or "").casefold().split())
+    return any(marker.casefold() in first[:600]
+               for marker in PASE_PROMPT_MARKERS)
+
+
 def pi_status(entry: dict) -> str:
     """Status implied by one session entry, or "" when it says nothing."""
     etype = entry.get("type")
@@ -740,6 +764,9 @@ class PiIndex:
                 if message.get("role") == "user":
                     first_user = message_text(message).strip()
                     first_user = first_user.splitlines()[0][:80] if first_user else ""
+
+        if is_pase_summary(name, first_user):
+            return {}
 
         status = ""
         activity = st.st_mtime
