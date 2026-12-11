@@ -1487,6 +1487,12 @@ class Picker:
         self.pane_before_search = ""
         self.color = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
         self.frame = 0
+        self.notice = ""
+        self.notice_until = 0.0
+
+    def flash(self, message: str, seconds: float = 4.0) -> None:
+        self.notice = message
+        self.notice_until = time.time() + seconds
 
     # -- terminal ------------------------------------------------------
     def enter(self) -> None:
@@ -1703,15 +1709,17 @@ class Picker:
             jump = f"⏎ jump{f' to {target}' if target else ''}"
             hints = (
                 f"  ↑↓/jk move   {jump}   1-0 pick   / search   "
-                f"g/G top/bottom   r resort   q quit",
-                f"  ↑↓/jk move   {jump}   1-0 pick   / search   g/G   r   q quit",
-                "  ↑↓/jk  ⏎ jump  1-0  / search  q quit",
+                f"g/G top/bottom   r resort   C-a pase   q quit",
+                f"  ↑↓/jk move   {jump}   1-0 pick   / search   g/G   r   C-a pase   q quit",
+                "  ↑↓/jk  ⏎ jump  1-0  / search  C-a pase  q quit",
             )
             hint = hints[-1]
             for candidate in hints:
                 if cell_width(candidate) <= budget:
                     hint = candidate
                     break
+            if self.notice and time.time() < self.notice_until:
+                hint = self.paint(self.notice, BOLD)
             lines.append(truncate(hint, budget))
 
         # Pad every row to the last usable column: a row that shrinks must
@@ -1774,6 +1782,25 @@ class Picker:
         else:
             subprocess.run(["tmux", "attach-session", "-t", pane.session])
 
+    def open_pase(self) -> None:
+        """Leave the picker, run ``pase tui`` and come back to the list."""
+        exe = shutil.which("pase")
+        if not exe:
+            self.flash("pase not found on PATH")
+            return
+        self.leave()
+        status = 0
+        try:
+            status = subprocess.run([exe, "tui"]).returncode
+        except OSError as exc:
+            self.flash(f"could not start pase: {exc.strerror or exc}")
+        finally:
+            self.enter()
+            self.frame = 0
+            self.refresh()
+        if status not in (0, None):
+            self.flash(f"pase tui exited with status {status}")
+
     def run(self) -> int:
         self.enter()
         target: Agent | None = None
@@ -1792,6 +1819,9 @@ class Picker:
                     if key == "quit":
                         quit_ = True
                         break
+                    if key == "\x01":  # C-a: open the pase TUI
+                        self.open_pase()
+                        continue
                     if self.searching:
                         if key == "esc":
                             self.cancel_search()

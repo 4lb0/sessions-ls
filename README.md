@@ -86,7 +86,12 @@ Interactive keys:
 | `Enter`        | jump to that pane in tmux       |
 | `g` / `G`      | first / last                    |
 | `r`            | re-sort by activity             |
+| `C-a`          | open `pase tui`, then come back |
 | `q` / `Esc`    | quit                            |
+
+`C-a` hands the terminal to `pase tui` and returns to the picker when you quit
+it, so the sessions list doubles as the entry point for PASE in the tmux popup.
+If `pase` is not on `PATH` the footer says so instead of leaving the picker.
 
 The first ten rows carry a shortcut: `1` to `9`, and `0` for the tenth. The
 number sits immediately to the left of the session name, so it lines up with
